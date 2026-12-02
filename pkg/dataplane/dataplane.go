@@ -36,6 +36,10 @@ const (
 	// CodeTokenInvalid refuses a token that expired, was revoked, or belongs to
 	// a window that is gone (KOSD-C-75).
 	CodeTokenInvalid = "token_invalid"
+	// CodeServiceUnavailable answers a token whose validity cannot be
+	// determined right now: a table that is missing or cannot be decoded is not
+	// a refusal of the token (KOSD-C-86).
+	CodeServiceUnavailable = "service_unavailable"
 	// CodeTokenForeignApp refuses a token minted for another application.
 	CodeTokenForeignApp = "token_foreign_app"
 	// CodeVolumeNotFound refuses a volume the cluster does not hold.
@@ -198,6 +202,11 @@ func (s *Service) authorize(next http.Handler) http.Handler {
 		}
 		binding, err := s.tokens.Authenticate(value)
 		if err != nil {
+			if errors.Is(err, ErrTableUnavailable) {
+				writeFailure(w, http.StatusServiceUnavailable, CodeServiceUnavailable,
+					"无法确定应用令牌的有效性，请稍后重试")
+				return
+			}
 			writeFailure(w, http.StatusUnauthorized, CodeTokenInvalid,
 				"应用令牌已失效，请重新打开窗口")
 			return
