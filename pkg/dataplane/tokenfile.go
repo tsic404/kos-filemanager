@@ -11,13 +11,13 @@ import (
 	"time"
 )
 
-// TokenTable resolves application tokens from the digest table the window host
-// publishes. The table never carries a token value, only the digest of one, so
-// reading it does not deliver a usable credential (KOSD-C-14).
+// TokenTable resolves application tokens from the digest table the control
+// plane publishes. The table never carries a token value, only the digest of
+// one, so reading it does not deliver a usable credential (KOSD-C-14).
 //
 // Every request reads the table again: a window that closes, an account that
 // signs out and an application that is uninstalled leave the table on the
-// host's next write, and the next request sees it (KOSD-C-75).
+// control plane's next write, and the next request sees it (KOSD-C-75).
 type TokenTable struct {
 	// Path is the published table; required.
 	Path string
@@ -45,18 +45,30 @@ type tokenTableEntry struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
+// Failures the table distinguishes (KOSD-C-86): a token the table does not
+// carry, or one past its deadline, is unauthenticated; a table that cannot be
+// read or decoded leaves the token's validity undetermined, which is a service
+// failure rather than a refusal of the token.
+var (
+	// ErrTokenInvalid marks a token the table does not carry, or one past its
+	// deadline.
+	ErrTokenInvalid = errors.New("dataplane: the application token is not live in the table")
+	// ErrTableUnavailable marks a table that cannot be read or decoded now.
+	ErrTableUnavailable = errors.New("dataplane: the token table is unavailable")
+)
+
 // Authenticate resolves one token value against the current table.
 func (t TokenTable) Authenticate(value string) (Binding, error) {
 	if t.Path == "" {
-		return Binding{}, errors.New("dataplane: no token table is configured")
+		return Binding{}, fmt.Errorf("%w: no token table is configured", ErrTableUnavailable)
 	}
 	raw, err := os.ReadFile(t.Path)
 	if err != nil {
-		return Binding{}, fmt.Errorf("dataplane: read the token table: %w", err)
+		return Binding{}, fmt.Errorf("%w: read the token table: %v", ErrTableUnavailable, err)
 	}
 	var document tokenTableDocument
 	if err := json.Unmarshal(raw, &document); err != nil {
-		return Binding{}, fmt.Errorf("dataplane: decode the token table: %w", err)
+		return Binding{}, fmt.Errorf("%w: decode the token table: %v", ErrTableUnavailable, err)
 	}
 	sum := sha256.Sum256([]byte(value))
 	presented := hex.EncodeToString(sum[:])
@@ -69,7 +81,7 @@ func (t TokenTable) Authenticate(value string) (Binding, error) {
 			continue
 		}
 		if entry.ExpiresAt.IsZero() || !now().Before(entry.ExpiresAt) {
-			return Binding{}, errors.New("dataplane: the application token expired")
+			return Binding{}, ErrTokenInvalid
 		}
 		return Binding{
 			AppID:     entry.AppID,
@@ -78,5 +90,5 @@ func (t TokenTable) Authenticate(value string) (Binding, error) {
 			ExpiresAt: entry.ExpiresAt,
 		}, nil
 	}
-	return Binding{}, errors.New("dataplane: the application token is not in the table")
+	return Binding{}, ErrTokenInvalid
 }
