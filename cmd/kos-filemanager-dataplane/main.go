@@ -28,27 +28,49 @@ func main() {
 	}
 }
 
+// run wires the process to its real inputs: the environment, the standalone
+// service that resolves the cluster credentials, the host's listen call, and the
+// interrupt or termination signal that ends it.
 func run() error {
-	deployment, err := dataplane.FromEnvironment(os.Getenv)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return serve(ctx, os.Getenv, standaloneHandler, (*http.Server).ListenAndServe)
+}
+
+// standaloneHandler assembles the data plane the process serves.
+func standaloneHandler(deployment dataplane.Deployment) (http.Handler, error) {
+	service, err := dataplane.NewStandalone(deployment)
+	if err != nil {
+		return nil, err
+	}
+	return service.Handler(), nil
+}
+
+// serve is the process's one decision path. Each outside input is a parameter,
+// so a unit case can drive every refusal and the shutdown without a cluster, a
+// bound port or a signal to its own process; the real binding and signal
+// handling are exercised by the integration process case.
+func serve(ctx context.Context, getenv func(string) string,
+	build func(dataplane.Deployment) (http.Handler, error),
+	listen func(*http.Server) error) error {
+	deployment, err := dataplane.FromEnvironment(getenv)
 	if err != nil {
 		return err
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	deployment.Log = log
-	service, err := dataplane.NewStandalone(deployment)
+	handler, err := build(deployment)
 	if err != nil {
 		return err
 	}
 	server := &http.Server{
 		Addr:              deployment.Addr,
-		Handler:           service.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	answered := make(chan error, 1)
-	go func() { answered <- server.ListenAndServe() }()
+	go func() { answered <- listen(server) }()
 	log.Info("data plane listens", "address", deployment.Addr, "volumeRoot", deployment.VolumeRoot)
 	select {
 	case err := <-answered:

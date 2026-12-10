@@ -1,5 +1,6 @@
-# Local entry points for the file manager. CI runs `lint`, `test` and
-# `acceptance`, one step per target; `package` builds the installable artifact.
+# Local entry points for the file manager. CI runs `lint`, `unit`, `coverage`
+# and `integration`, one step per target; `package` builds the installable
+# artifact.
 #
 # Nothing here pushes or publishes: the repository is the delivery.
 SHELL := /bin/sh
@@ -18,7 +19,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all fmt-check vet js-check lint test acceptance js-test envtest-version envtest-assets package clean
+.PHONY: all fmt-check vet js-check lint unit integration coverage test envtest-version envtest-assets package clean
 
 all: lint test
 
@@ -34,21 +35,34 @@ vet:
 # js-check parses the window module before a browser ever loads it: the asset is
 # shipped as it is, so a syntax error would otherwise surface only at runtime.
 js-check:
-	$(JS) --check pkg/product/assets/app.js
+	@for file in $$(git ls-files '*.js'); do $(JS) --check "$$file" || exit 1; done
 
-# js-test runs the window's browser-side cases against the module the package
-# ships; no build step and no install are involved.
-js-test:
-	$(JS) --test tests/acceptance/*/*.test.js
+# unit runs the migrated unit tests: the Go packages that ship production code
+# and the window's browser-side cases. No API server, no cluster: the cases under
+# pkg/ and tests/unit stand their own facts up.
+unit:
+	$(GO) test ./pkg/... ./cmd/... -count=1
+	@files=$$(git ls-files --cached --others --exclude-standard -- ':(glob)tests/unit/**/*.test.js'); \
+	$(JS) --test $$files
+
+# integration keeps the contract evidence that needs a real API server, the
+# install path and the console's asset service; it is deliberately not part of
+# the coverage denominator.
+integration: envtest-assets
+	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./tests/integration/... -count=1 -p 1 -v
+
+# coverage is the one gate: raw Go statement counts and Node line counts, with
+# the Node source-completeness guard. GO_RUN and NODE_NAME_PATTERN select a real
+# subset of tests without changing the denominator.
+coverage:
+	@status=0; \
+	COVERAGE_MIN=$(COVERAGE_MIN) GO_RUN='$(GO_RUN)' GO=$(GO) bash hack/coverage.sh go || status=1; \
+	COVERAGE_MIN=$(COVERAGE_MIN) NODE_NAME_PATTERN='$(NODE_NAME_PATTERN)' JS=$(JS) bash hack/coverage.sh node || status=1; \
+	exit $$status
 
 lint: fmt-check vet js-check
 
-# test runs the unit and acceptance suites; both need a real API server.
-test: envtest-assets js-test
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 ./...
-
-acceptance: envtest-assets
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 ./tests/... -count=1 -v
+test: unit
 
 # package writes the SDK-packed artifact and the digest an install request names
 # (KOSD-C-17, SDK-C-4).
@@ -86,5 +100,10 @@ envtest-assets:
 	fi; \
 	printf '%s\n' "$(ENVTEST_K8S_VERSION)" > "$(ENVTEST_STAMP)"
 
+COVERAGE_MIN ?= 80
+GO_RUN ?= .
+NODE_NAME_PATTERN ?=
+
 clean:
+	$(GO) clean -testcache
 	rm -rf bin dist

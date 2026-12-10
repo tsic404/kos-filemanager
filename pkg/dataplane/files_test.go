@@ -104,15 +104,8 @@ func TestBrowseAndPreviewAreNotCached(t *testing.T) {
 // headers decoded.
 func callResponse(t *testing.T, plane *dataPlane, route string) (int, http.Header, map[string]any) {
 	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, plane.server.URL+route, nil)
-	if err != nil {
-		t.Fatalf("build the request: %v", err)
-	}
-	request.Header.Set("Authorization", "Bearer alice-token")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("call %s: %v", route, err)
-	}
+	response := plane.do(http.MethodGet, route, nil,
+		map[string]string{"Authorization": "Bearer alice-token"})
 	defer response.Body.Close()
 	body := map[string]any{}
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
