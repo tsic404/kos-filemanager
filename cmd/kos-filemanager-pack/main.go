@@ -17,18 +17,19 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	origin := flag.String("origin", product.DefaultEntryOrigin, "application entry origin (absolute https)")
+	out := flag.String("out", "dist", "directory the artifact and its digest are written to")
+	flag.Parse()
+	if err := run(*origin, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "kos-filemanager-pack:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	origin := flag.String("origin", product.DefaultEntryOrigin, "application entry origin (absolute https)")
-	out := flag.String("out", "dist", "directory the artifact and its digest are written to")
-	flag.Parse()
-
-	pkg, archive, err := product.Build(*origin)
+// run writes the package an install request names, and the digest that covers
+// it, into one directory.
+func run(origin, out string) error {
+	pkg, archive, err := product.Build(origin)
 	if err != nil {
 		return err
 	}
@@ -37,15 +38,15 @@ func run() error {
 	if _, err := packaging.Verify(archive, pkg.Digest); err != nil {
 		return fmt.Errorf("verify the packed artifact: %w", err)
 	}
-	if err := os.MkdirAll(*out, 0o755); err != nil {
+	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
 	base := fmt.Sprintf("%s-%s", product.Identifier, product.Version)
-	archivePath := filepath.Join(*out, base+".tar.gz")
+	archivePath := filepath.Join(out, base+".tar.gz")
 	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
 		return err
 	}
-	digestPath := filepath.Join(*out, base+".digest")
+	digestPath := filepath.Join(out, base+".digest")
 	if err := os.WriteFile(digestPath, []byte(pkg.Digest.String()+"\n"), 0o644); err != nil {
 		return err
 	}

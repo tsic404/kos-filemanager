@@ -1,8 +1,9 @@
 name: CI
 
 # The check a pull request can show before it is merged. The steps mirror the
-# Makefile entry points one to one: formatting and vet run on their own, then
-# the unit and acceptance suites run against a real API server.
+# Makefile entry points one to one: formatting, vet and the browser modules'
+# syntax check run on their own, then the unit tests with their coverage gate
+# and the contract-level integration cases that need a real API server.
 
 on:
   pull_request:
@@ -34,8 +35,14 @@ jobs:
         with:
           node-version: 22
 
-      - name: Format and vet
+      - name: Format, vet and syntax check
         run: make lint
+
+      - name: Unit tests
+        run: make unit
+
+      - name: Coverage gates
+        run: make coverage
 
       - name: Read the pinned envtest version
         id: envtest
@@ -47,8 +54,5 @@ jobs:
           path: bin/envtest
           key: envtest-${{ runner.os }}-${{ runner.arch }}-v${{ steps.envtest.outputs.version }}
 
-      - name: Unit and acceptance tests
-        run: make test
-
-      - name: Acceptance suite
-        run: make acceptance
+      - name: Contract integration cases
+        run: make integration

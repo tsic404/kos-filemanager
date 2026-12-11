@@ -3,7 +3,7 @@
 KOS 系统应用项目：扩展包 — 授权卷内的文件浏览与传输。
 
 - 设计：`tsic/kos-design` 仓的 `kos-filemanager/`（范围、契约、验收、决策记录）
-- 设计依据：`tsic/kos-design@05bf60a`
+- 设计依据：`tsic/kos-design@96d119f`
 
 ## 边界
 
@@ -22,7 +22,8 @@ KOS 系统应用项目：扩展包 — 授权卷内的文件浏览与传输。
 | `cmd/kos-filemanager-pack/` | 构建带摘要的安装包 | `KOSD-C-17`、`SDK-C-4` |
 | `cmd/kos-filemanager-dataplane/` | 独立数据面进程：按环境注入装配，缺项拒绝启动 | `KOSD-NG-10`，引用 `KOSD-C-12` |
 | `config/dataplane/` | 独立数据面的部署清单：Deployment、Service、ServiceAccount 与只读卷的最小权限 | `KOSD-NG-10`、`FILE-C-1` |
-| `tests/acceptance/<TC-id>/` | 验收用例，目录名取设计编号；`shell.test.js` 是用例的窗口侧部分 | `03-acceptance.md` 的对应条目 |
+| `tests/unit/` | 单测：数据面的路径、浏览、预览、传输、变更与装配规则，窗口的浏览器侧用例 | `verification/criteria.md` 的对应条目 |
+| `tests/integration/<行为>/` | 契约证据，目录按承载的行为命名（`window-scope/`、`volume-phases/`、`browsing/`、`preview/`、`transfers/`、`changes/`、`ownership-transfer/`、`console-window/`、`product-install/`、`product-withdrawal/`、`standalone/`）：需要真实 API server、安装路径、资产服务与真实进程的部分 | `verification/criteria.md` 的对应条目 |
 
 ### 窗口
 
@@ -97,7 +98,7 @@ KOS 系统应用项目：扩展包 — 授权卷内的文件浏览与传输。
 
 本仓产出的包由 kosd 的安装路径摄取：`manifest.json`、`assets/` 与 `digest`（`KOSD-C-17`），摘要不匹配时拒绝；`apps` 类随组件激活装载，`GET /api/v1/apps` 把扩展、组件、阶段、摘要与清单交给窗口宿主。安装后窗口出现在投影与窗口宿主里，卸载后同时消失，其余产品与内核对象不变。
 
-`tests/acceptance/KOSD-TC-155/` 用这条真实路径取证：以 SDK 打出的包发起安装、读取投影与窗口宿主、卸载后再读，并用摘要不符的请求验证拒绝面；资产面用 `kos-dashboard` 的资产服务与签名地址逐个取回入口文档和三个相对子资源。
+`tests/integration/product-install/` 用这条真实路径取证：以 SDK 打出的包发起安装、读取投影与窗口宿主、卸载后再读，并用摘要不符的请求验证拒绝面；资产面用 `kos-dashboard` 的资产服务与签名地址逐个取回入口文档和三个相对子资源。
 
 数据面的部署形态是独立服务：它有自己的集群凭据；控制台 BFF 不持有集群凭据（`KOSD-C-12`），因此不能把数据面挂在 BFF 进程里。`dataplane.AppHost` 只是同进程用例的适配；独立部署用 `dataplane.TokenTable` 校验令牌：窗口宿主把每个活动令牌的**摘要**连同应用、账号、窗口实例与到期发布成一份表，数据面每次请求重读该表，因此关窗、退出与卸载在下一次请求即生效（`KOSD-C-75`）。
 
@@ -115,24 +116,31 @@ KOS 系统应用项目：扩展包 — 授权卷内的文件浏览与传输。
 
 ```sh
 make lint        # gofmt + go vet + node --check
-make test        # 窗口浏览器用例 + 单元与验收用例，需要 envtest（自动下载并校验 sha512）
-make acceptance  # 只跑 tests/acceptance 的 Go 部分，一条命令
-make js-test     # 只跑窗口的浏览器侧用例，需要 node 22+
+make unit        # 单测：Go 的 pkg/... 与 cmd/...，以及 tests/unit 的窗口用例
+make coverage    # 覆盖率门禁：Go 语句 + Node 行，低于 COVERAGE_MIN（默认 80）即失败
+make integration # 契约证据：tests/integration 需要 envtest（自动下载并校验 sha512）
 make package     # 构建安装包与摘要
 ```
 
+单测在 `pkg/dataplane/`、`pkg/product/`、`cmd/*/` 与 `tests/unit/`：它们自备事实（
+临时目录作卷、固定令牌表与卷投影），不启动 API server，也不访问网络。覆盖率只按这些单测计，
+`tests/integration` 不计入分子分母。口径、命名规则与旧用例的迁移表见 `TESTING.md`。
+
 | 目录 | 判据 |
 |---|---|
-| `tests/acceptance/FILE-TC-1/` | 列表只含自己拥有的卷；偏好中的他人卷仍可读但不进列表；第二个会话只看自己的卷；`shell.test.js` 校验窗口按存储的视图与初始路径渲染该列表 |
-| `tests/acceptance/FILE-TC-2/` | 关窗后令牌被拒；控制台会话 Cookie 被拒；产品产出的入口对象指向包内声明的应用；窗口声明给出默认/最小尺寸、单实例与默认状态；`shell.test.js` 校验握手来源、令牌使用与失效提示 |
-| `tests/acceptance/FILE-TC-3/` | 已绑定、未绑定与丢失三态可区分；不可用时 409 且原因可读；恢复后下一次浏览可操作 |
-| `tests/acceptance/FILE-TC-8/` | 转移后原所有者列表不再含该卷，新所有者可浏览 |
-| `tests/acceptance/FILE-TC-4/` | 浏览取自卷的当前内容；条目字段；进入目录与返回卷根；卷根边界与卷外链接被拒且原因可读；截断标注；`shell.test.js` 校验窗口打开卷、导航、条目渲染与拒绝原因 |
-| `tests/acceptance/FILE-TC-5/` | 文本与图片预览显示内容并保持只读；不支持的类型给出原因；`shell.test.js` 校验窗口按 data URL 渲染预览、只发读取请求与拒绝原因 |
-| `tests/acceptance/FILE-TC-6/` | 上传落到浏览所在目录、进度可读且与文件总量一致；同名冲突确认前与取消后目标不变；取消与中途失败不留半份文件；缺失/不可读文件的下载被拒绝并给出原因；`shell.test.js` 校验窗口的上传进度、冲突确认与取消、下载进度与拒绝原因 |
-| `tests/acceptance/FILE-TC-7/` | 重命名到已存在的名字被拒且不覆盖；复制（含同卷内复制）与移动到本账号的另一个卷生效且源端保留；复制到他人卷被拒；非空目录的删除先列出受影响条目与子目录数量、确认后才删除；卷根不可删除；向只读目录复制、移动与删除不可清空的树都被拒且两端不留半份结果；暂存树已含只读子目录时目录复制失败，目标卷不残留暂存条目；`shell.test.js` 校验四项入口、冲突原因呈现与重读、目标卷只取授权列表（含默认源卷）、确认/取消与卷根拒绝 |
-| `tests/acceptance/KOSD-TC-155/` | 系统组件装载与卸载：窗口出现在控制面投影与窗口宿主、卸载后消失、摘要不符被拒；资产服务按签名地址返回入口文档与相对子资源；偏好数据按声明撤除，其余产品与内核对象不变 |
-| `tests/shell/harness.js` | 窗口用例共用的浏览器替身（文档、帧窗口、fetch 与流式应答、时钟） |
+| `tests/integration/window-scope/` | 列表只含自己拥有的卷；偏好中的他人卷仍可读但不进列表；第二个会话只看自己的卷；浏览器侧见 `tests/unit/window/authorized-volumes.test.js` |
+| `tests/integration/token-ownership/` | 关窗后令牌被拒；控制台会话 Cookie 被拒；产品产出的入口对象指向包内声明的应用；窗口声明给出默认/最小尺寸、单实例与默认状态；浏览器侧见 `tests/unit/window/token-handshake.test.js` |
+| `tests/integration/volume-phases/` | 已绑定、未绑定与丢失三态可区分；不可用时 409 且原因可读；恢复后同一令牌列出卷内样本并读出原字节 |
+| `tests/integration/ownership-transfer/` | 转移后原所有者列表不再含该卷且直接请求 403；新所有者列出该卷并读到样本条目与字节 |
+| `tests/integration/browsing/` | 浏览取自卷的当前内容；条目字段；进入目录与返回卷根；卷根边界与卷外链接被拒且原因可读；截断标注；浏览器侧见 `tests/unit/window/browse.test.js` |
+| `tests/integration/preview/` | 文本与图片预览显示内容并保持只读；不支持的类型给出原因；浏览器侧见 `tests/unit/window/preview.test.js` |
+| `tests/integration/transfers/` | 上传落到浏览所在目录、进度可读且与文件总量一致；同名冲突确认前与取消后目标不变；取消与中途失败不留半份文件；缺失/不可读文件的下载被拒绝并给出原因；浏览器侧见 `tests/unit/window/transfer.test.js` |
+| `tests/integration/changes/` | 重命名到已存在的名字被拒且不覆盖；复制（含同卷内复制）与移动到本账号的另一个卷生效且源端保留；复制到他人卷被拒；非空目录的删除先列出受影响条目与子目录数量、确认后才删除；卷根不可删除；向只读目录复制、移动与删除不可清空的树都被拒且两端不留半份结果；暂存树已含只读子目录时目录复制失败，目标卷不残留暂存条目；浏览器侧见 `tests/unit/window/operations.test.js` |
+| `tests/integration/product-install/` | 系统组件装载与卸载：窗口出现在控制面投影与窗口宿主、卸载后消失、摘要不符被拒；资产服务按签名地址返回入口文档与相对子资源；偏好数据按声明撤除，其余产品与内核对象不变 |
+| `tests/integration/product-withdrawal/` | 同装程序经安装通行证撤除后，卷对象身份与 owner 不变；原所有者重开窗口仍列出并读出样本，他人不可见亦不可读（FILE-AC-7 / FILE-TC-10 的本仓部分） |
+| `tests/integration/standalone/` | 真实进程：按环境装配后服务授权卷；SIGTERM 干净退出；被占端口以非零码失败（均带超时与清理） |
+| `tests/unit/window/narrow-window.test.js` | FILE-TC-9 的窗口侧：窄窗里的路径、视图切换、预览属性、取消上传与返回上级 |
+| `tests/unit/harness.js` | 窗口单测共用的浏览器替身（文档、帧窗口、fetch 与流式应答、时钟） |
 
 ## 依赖
 

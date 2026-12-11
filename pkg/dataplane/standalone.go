@@ -75,6 +75,13 @@ func FromEnvironment(getenv func(string) string) (Deployment, error) {
 // NewStandalone builds the data plane a standalone process serves. The cluster
 // access comes from the deployment, never from a window host in this process.
 func NewStandalone(deployment Deployment) (*Service, error) {
+	return newStandalone(deployment, rest.InClusterConfig)
+}
+
+// newStandalone is NewStandalone with the in-cluster resolver as a parameter,
+// so a unit case can drive the credential decision on a host that has no
+// service account and does not read one.
+func newStandalone(deployment Deployment, inCluster func() (*rest.Config, error)) (*Service, error) {
 	if deployment.VolumeRoot == "" {
 		return nil, fmt.Errorf("dataplane: refusing to start: %s must be injected", EnvVolumeRoot)
 	}
@@ -87,7 +94,7 @@ func NewStandalone(deployment Deployment) (*Service, error) {
 	if err := requireFile(EnvTokenTable, deployment.TokenTable); err != nil {
 		return nil, err
 	}
-	config, err := clusterConfig(deployment.Kubeconfig)
+	config, err := clusterConfig(deployment.Kubeconfig, inCluster)
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +111,10 @@ func NewStandalone(deployment Deployment) (*Service, error) {
 	})
 }
 
-// clusterConfig resolves the cluster credentials the data plane runs with.
-func clusterConfig(kubeconfig string) (*rest.Config, error) {
+// clusterConfig resolves the cluster credentials the data plane runs with. An
+// injected kubeconfig wins; otherwise inCluster supplies the pod's service
+// account, and its absence is the refusal.
+func clusterConfig(kubeconfig string, inCluster func() (*rest.Config, error)) (*rest.Config, error) {
 	if kubeconfig != "" {
 		config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 		if err != nil {
@@ -113,7 +122,7 @@ func clusterConfig(kubeconfig string) (*rest.Config, error) {
 		}
 		return config, nil
 	}
-	config, err := rest.InClusterConfig()
+	config, err := inCluster()
 	if err != nil {
 		return nil, fmt.Errorf("dataplane: refusing to start: no %s and no in-cluster service account: %w",
 			EnvKubeconfig, err)

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -73,11 +76,13 @@ func (p preferences) Preferences(context.Context, string) (map[string]string, er
 	return p.values, nil
 }
 
-// dataPlane is one running service with its credential table.
+// dataPlane is one assembled service with its credential table. Requests go
+// through its handler in this process: the cases open no socket, so a host that
+// forbids listening can still run them.
 type dataPlane struct {
-	t      *testing.T
-	server *httptest.Server
-	tokens tokens
+	t       *testing.T
+	handler http.Handler
+	tokens  tokens
 }
 
 // start builds the service over one volume set and one token table.
@@ -102,25 +107,34 @@ func startConfigured(t *testing.T, config dataplane.Config) *dataPlane {
 	if err != nil {
 		t.Fatalf("build the data plane: %v", err)
 	}
-	server := httptest.NewServer(service.Handler())
-	t.Cleanup(server.Close)
-	return &dataPlane{t: t, server: server, tokens: table}
+	return &dataPlane{t: t, handler: service.Handler(), tokens: table}
+}
+
+// callHandler sends one request to a handler in this process and returns its
+// answer. No socket is opened, so the response is exactly what the handler
+// wrote.
+func callHandler(t *testing.T, handler http.Handler, method, path string, body io.Reader,
+	headers map[string]string) *http.Response {
+	t.Helper()
+	request := httptest.NewRequest(method, path, body)
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder.Result()
+}
+
+// do sends one request to this service's handler in this process.
+func (d *dataPlane) do(method, path string, body io.Reader, headers map[string]string) *http.Response {
+	d.t.Helper()
+	return callHandler(d.t, d.handler, method, path, body, headers)
 }
 
 // call sends one request and decodes the answer.
 func (d *dataPlane) call(method, path string, headers map[string]string) (int, map[string]any) {
 	d.t.Helper()
-	request, err := http.NewRequest(method, d.server.URL+path, nil)
-	if err != nil {
-		d.t.Fatalf("build the request: %v", err)
-	}
-	for name, value := range headers {
-		request.Header.Set(name, value)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		d.t.Fatalf("call %s %s: %v", method, path, err)
-	}
+	response := d.do(method, path, nil, headers)
 	defer response.Body.Close()
 	body := map[string]any{}
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
@@ -388,22 +402,57 @@ func TestVolumeRefusals(t *testing.T) {
 	}
 }
 
-// TestRecoveredVolumeIsUsableOnTheNextRequest checks FILE-C-2's recovery
-// clause: the same window and token see the new phase without reopening.
-func TestRecoveredVolumeIsUsableOnTheNextRequest(t *testing.T) {
+// TestRecoveredVolume__servesItsDirectoryOnTheNextRequest checks FILE-C-2's recovery
+// clause: the same window and token see the new phase without reopening, and
+// the recovered volume's own directory answers with its entries. A volume whose
+// status turns Bound while its directory handling is broken still fails here.
+func TestRecoveredVolume__servesItsDirectoryOnTheNextRequest(t *testing.T) {
+	base := t.TempDir()
+	writeTree(t, filepath.Join(base, "team", "recovering"), "kept.txt", "kept-content\n")
 	source := &volumes{observed: []dataplane.ObservedVolume{
 		volume("recovering", account, volumeapi.PhasePending, "", clock),
 	}}
-	plane := start(t, source, preferences{})
+	plane := startConfigured(t, dataplane.Config{Volumes: source,
+		Roots: dataplane.DirectoryRoots{Base: base}})
 
-	if status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/recovering", "alice-token"); status != http.StatusConflict {
+	if status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/recovering/entries", "alice-token"); status != http.StatusConflict {
 		t.Fatalf("pending volume = %d %v, want 409", status, body)
 	}
-	source.observed[0].Volume.Status.Phase = volumeapi.PhaseBound
-	source.observed[0].Volume.Status.Node = "node-a"
-	if status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/recovering", "alice-token"); status != http.StatusOK {
+	source.observed[0] = volume("recovering", account, volumeapi.PhaseBound, "node-a", clock)
+	status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/recovering/entries", "alice-token")
+	if status != http.StatusOK {
 		t.Fatalf("recovered volume = %d %v, want 200 on the next request", status, body)
 	}
+	if names := entryNames(t, body); len(names) != 1 || names[0] != "kept.txt" {
+		t.Fatalf("recovered listing = %v, want the directory's kept.txt", names)
+	}
+	status, body = plane.callWithToken(http.MethodGet,
+		"/files/volumes/team/recovering/preview?path=kept.txt", "alice-token")
+	if status != http.StatusOK {
+		t.Fatalf("preview after recovery = %d %v, want 200", status, body)
+	}
+	if content, _ := body["content"].(string); content != "kept-content\n" {
+		t.Fatalf("preview after recovery = %q, want the file's own bytes", content)
+	}
+}
+
+// entryNames lists the names one listing answer carries.
+func entryNames(t *testing.T, body map[string]any) []string {
+	t.Helper()
+	raw, ok := body["entries"].([]any)
+	if !ok {
+		t.Fatalf("answer carries no entry list: %v", body)
+	}
+	names := make([]string, 0, len(raw))
+	for _, item := range raw {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("entry is not an object: %v", item)
+		}
+		name, _ := entry["name"].(string)
+		names = append(names, name)
+	}
+	return names
 }
 
 // TestWindowServesDeclaredPreferences checks the view and initial path the
@@ -478,5 +527,62 @@ func TestHealthNeedsNoCredential(t *testing.T) {
 	}
 	if application, _ := body["application"].(string); application != product.AppID {
 		t.Fatalf("health names application %q, want %q", application, product.AppID)
+	}
+}
+
+// TestVolumeSamples__stayReadableToTheOwnerAndHiddenFromOthers checks the part of
+// FILE-AC-7 / FILE-TC-10 this service owns: a Bound volume serves its owner the
+// sample with its own bytes and unchanged file, and another account gets neither
+// the listing nor the bytes. Withdrawing the program that used the volume and
+// keeping the volume object are the App Store's and the control plane's action
+// (KOSD-C-122, KOSD-F-5); the integration withdrawal case drives that pass.
+func TestVolumeSamples__stayReadableToTheOwnerAndHiddenFromOthers(t *testing.T) {
+	base := t.TempDir()
+	path := writeTree(t, filepath.Join(base, "team", "bound-data"), "sample.txt", "sample-bytes\n")
+	source := &volumes{observed: []dataplane.ObservedVolume{
+		volume("bound-data", account, volumeapi.PhaseBound, "node-a", clock),
+	}}
+	plane := startConfigured(t, dataplane.Config{Volumes: source,
+		Roots: dataplane.DirectoryRoots{Base: base}})
+	plane.tokens["bob-token"] = dataplane.Binding{
+		AppID: product.AppID, Account: foreign, WindowID: "window-2", ExpiresAt: clock.Add(10 * time.Minute),
+	}
+
+	status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/bound-data/entries", "alice-token")
+	if status != http.StatusOK {
+		t.Fatalf("owner listing = %d %v, want 200", status, body)
+	}
+	if names := entryNames(t, body); len(names) != 1 || names[0] != "sample.txt" {
+		t.Fatalf("owner listing = %v, want the volume's sample.txt", names)
+	}
+	status, body = plane.callWithToken(http.MethodGet,
+		"/files/volumes/team/bound-data/preview?path=sample.txt", "alice-token")
+	if status != http.StatusOK {
+		t.Fatalf("owner preview = %d %v, want 200", status, body)
+	}
+	if content, _ := body["content"].(string); content != "sample-bytes\n" {
+		t.Fatalf("owner preview = %q, want the sample's own bytes", content)
+	}
+
+	// The other account's window does not list the volume, and asking for it
+	// directly is refused by ownership rather than answered as missing.
+	_, windowBody := plane.callWithToken(http.MethodGet, "/files/window", "bob-token")
+	for _, name := range volumeNames(t, windowBody) {
+		if name == "bound-data" {
+			t.Fatalf("the other account's window lists bound-data: %v", windowBody)
+		}
+	}
+	for _, route := range []string{"/entries", "/preview?path=sample.txt"} {
+		status, body := plane.callWithToken(http.MethodGet, "/files/volumes/team/bound-data"+route, "bob-token")
+		if status != http.StatusForbidden {
+			t.Fatalf("the other account's %s = %d %v, want 403", route, status, body)
+		}
+		if code := errorCode(t, body); code != dataplane.CodeVolumeUnauthorized {
+			t.Fatalf("the other account's %s code = %q, want %q", route, code, dataplane.CodeVolumeUnauthorized)
+		}
+	}
+
+	if onDisk, _ := os.ReadFile(path); string(onDisk) != "sample-bytes\n" {
+		t.Fatalf("the sample after both accounts read = %q, want it unchanged", onDisk)
 	}
 }

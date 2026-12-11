@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,10 +68,9 @@ func TestUnreadableTableAnswersServiceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build the data plane: %v", err)
 	}
-	server := httptest.NewServer(service.Handler())
-	t.Cleanup(server.Close)
+	handler := service.Handler()
 
-	missing := readWindow(t, server, "live-token-value")
+	missing := readWindow(t, handler, "live-token-value")
 	if missing.status != http.StatusServiceUnavailable {
 		t.Fatalf("missing table = %d %v, want %d", missing.status, missing.body, http.StatusServiceUnavailable)
 	}
@@ -83,7 +81,7 @@ func TestUnreadableTableAnswersServiceUnavailable(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not a table"), 0o600); err != nil {
 		t.Fatalf("write a corrupt table: %v", err)
 	}
-	corrupt := readWindow(t, server, "live-token-value")
+	corrupt := readWindow(t, handler, "live-token-value")
 	if corrupt.status != http.StatusServiceUnavailable {
 		t.Fatalf("corrupt table = %d %v, want %d", corrupt.status, corrupt.body, http.StatusServiceUnavailable)
 	}
@@ -92,7 +90,7 @@ func TestUnreadableTableAnswersServiceUnavailable(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"tokens":[]}`), 0o600); err != nil {
 		t.Fatalf("write an empty table: %v", err)
 	}
-	refused := readWindow(t, server, "live-token-value")
+	refused := readWindow(t, handler, "live-token-value")
 	if refused.status != http.StatusUnauthorized {
 		t.Fatalf("unknown token = %d %v, want %d", refused.status, refused.body, http.StatusUnauthorized)
 	}
@@ -107,18 +105,11 @@ type windowAnswer struct {
 	body   map[string]any
 }
 
-// readWindow opens the window route with one bearer token.
-func readWindow(t *testing.T, server *httptest.Server, token string) windowAnswer {
+// readWindow opens the window route with one bearer token, in this process.
+func readWindow(t *testing.T, handler http.Handler, token string) windowAnswer {
 	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, server.URL+"/files/window", nil)
-	if err != nil {
-		t.Fatalf("build the window read: %v", err)
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("read the window: %v", err)
-	}
+	response := callHandler(t, handler, http.MethodGet, "/files/window", nil,
+		map[string]string{"Authorization": "Bearer " + token})
 	defer response.Body.Close()
 	decoded := map[string]any{}
 	if err := json.NewDecoder(response.Body).Decode(&decoded); err != nil {

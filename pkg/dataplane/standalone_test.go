@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,25 +59,10 @@ func TestFromEnvironmentRefusesAMissingInjection(t *testing.T) {
 	}
 }
 
-// httptestServer serves one handler for a case.
-func httptestServer(handler http.Handler) *httptest.Server {
-	return httptest.NewServer(handler)
-}
-
-// get sends one request and decodes the answer.
-func get(t *testing.T, url string, headers map[string]string) (int, map[string]any) {
+// get sends one request to a handler in this process and decodes the answer.
+func get(t *testing.T, handler http.Handler, path string, headers map[string]string) (int, map[string]any) {
 	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatalf("build the request: %v", err)
-	}
-	for name, value := range headers {
-		request.Header.Set(name, value)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("send the request: %v", err)
-	}
+	response := callHandler(t, handler, http.MethodGet, path, nil, headers)
 	defer response.Body.Close()
 	raw, err := io.ReadAll(response.Body)
 	if err != nil {
@@ -213,17 +197,16 @@ func TestStandaloneServesHealthAndRefusesWithoutAToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the standalone data plane: %v", err)
 	}
-	server := httptestServer(service.Handler())
-	defer server.Close()
-	status, body := get(t, server.URL+"/healthz", nil)
+	handler := service.Handler()
+	status, body := get(t, handler, "/healthz", nil)
 	if status != http.StatusOK {
 		t.Fatalf("health = %d %v, want 200", status, body)
 	}
-	status, body = get(t, server.URL+"/files/window", nil)
+	status, body = get(t, handler, "/files/window", nil)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("window without a token = %d %v, want 401", status, body)
 	}
-	status, body = get(t, server.URL+"/files/window", map[string]string{
+	status, body = get(t, handler, "/files/window", map[string]string{
 		"Authorization": "Bearer live-token-value",
 	})
 	if status == http.StatusUnauthorized {

@@ -1,199 +1,175 @@
 package main
 
+// The cases below drive the standalone process's decision path with the outside
+// inputs as parameters: the deployment inputs it insists on, the failures it
+// reports, and the shutdown a cancelled context asks for (KOSD-C-12,
+// KOSD-C-73). A real port and a real SIGTERM are the integration process case's
+// job, so none of these cases opens a socket, signals this process or reads the
+// host's credentials. Every wait has a deadline, and no stand-in calls t.Fatal
+// from serve's goroutine: an unexpected listener call is reported to the test
+// goroutine instead, so a regression fails the case instead of hanging it.
+
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"io"
-	"net"
+	"context"
+	"errors"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
-
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kos-filemanager/pkg/dataplane"
 )
 
-// binary builds this command once per case and returns its path.
-func binary(t *testing.T) string {
+// serveWithin runs one serve call on its own goroutine and fails the case when
+// it does not return inside the deadline.
+func serveWithin(t *testing.T, within time.Duration, call func() error) error {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kos-filemanager-dataplane")
-	build := exec.Command("go", "build", "-o", path, ".")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build the command: %v\n%s", err, output)
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(within):
+		t.Fatalf("serve did not return within %s", within)
+		return nil
 	}
-	return path
 }
 
-// TestProcessRefusesToStartWithoutInjection proves the process exits instead of
-// serving with an authorization input left out.
-func TestProcessRefusesToStartWithoutInjection(t *testing.T) {
-	command := exec.Command(binary(t))
-	command.Env = []string{"PATH=" + os.Getenv("PATH")}
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
-	err := command.Run()
-	if err == nil {
-		t.Fatal("the process started without any injected input")
+// deploymentInputs answers the four deployment inputs from one map, so a case
+// states exactly what the process would read.
+func deploymentInputs(values map[string]string) func(string) string {
+	return func(name string) string { return values[name] }
+}
+
+// servingInputs are the inputs a case that is not about the startup refusals
+// injects.
+func servingInputs() map[string]string {
+	return map[string]string{
+		dataplane.EnvAddr:       "127.0.0.1:0",
+		dataplane.EnvVolumeRoot: "/volumes",
+		dataplane.EnvTokenTable: "/tokens.json",
 	}
-	if !strings.Contains(stderr.String(), "refusing to start") {
-		t.Fatalf("stderr = %q, want a refusal", stderr.String())
-	}
-	for _, name := range []string{"KOS_FILEMANAGER_VOLUME_ROOT", "KOS_FILEMANAGER_TOKEN_TABLE"} {
-		if !strings.Contains(stderr.String(), name) {
-			t.Fatalf("stderr = %q, does not name %s", stderr.String(), name)
+}
+
+// handlerOf stands in for the assembled data plane, whose own cases live with
+// the package.
+func handlerOf(t *testing.T) func(dataplane.Deployment) (http.Handler, error) {
+	t.Helper()
+	return func(dataplane.Deployment) (http.Handler, error) { return http.NewServeMux(), nil }
+}
+
+// listenerSink returns a listener stand-in that reports an unexpected call to
+// the test goroutine instead of failing on serve's goroutine.
+func listenerSink() (func(*http.Server) error, <-chan struct{}) {
+	called := make(chan struct{}, 1)
+	return func(*http.Server) error {
+		select {
+		case called <- struct{}{}:
+		default:
 		}
+		return errors.New("the listener ran although the case expects a refusal")
+	}, called
+}
+
+// requireNoListenerCall fails when the listener ran although the case asserts a
+// refusal before it.
+func requireNoListenerCall(t *testing.T, called <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-called:
+		t.Fatalf("serve reached the listener before the refusal it asserts")
+	default:
 	}
 }
 
-// TestProcessServesAnAuthorizedVolume starts the built command against a real
-// API server, a real volume directory and a published token table, then reads
-// the volume list the way a window does (FILE-C-1, KOSD-C-75).
-func TestProcessServesAnAuthorizedVolume(t *testing.T) {
-	cluster := harness.Start(t)
-	cluster.Create(t, harness.Volume(harness.Namespace, "alice-data", map[string]any{
-		"owner": "alice", "capacity": "1Gi",
-	}))
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, harness.Namespace, "alice-data"), 0o755); err != nil {
-		t.Fatalf("create the volume directory: %v", err)
-	}
-	value := "delivered-token-value"
-	sum := sha256.Sum256([]byte(value))
-	tablePath := filepath.Join(t.TempDir(), "tokens.json")
-	encoded, err := json.Marshal(map[string]any{"tokens": []map[string]any{{
-		"digest":    hex.EncodeToString(sum[:]),
-		"appId":     "kos-filemanager",
-		"account":   "alice",
-		"windowId":  "window-1",
-		"expiresAt": time.Now().Add(10 * time.Minute),
-	}}})
-	if err != nil {
-		t.Fatalf("encode the token table: %v", err)
-	}
-	if err := os.WriteFile(tablePath, encoded, 0o600); err != nil {
-		t.Fatalf("write the token table: %v", err)
-	}
-	address := freeAddress(t)
-	command := exec.Command(binary(t))
-	command.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"KOS_FILEMANAGER_ADDR=" + address,
-		"KOS_FILEMANAGER_VOLUME_ROOT=" + root,
-		"KOS_FILEMANAGER_TOKEN_TABLE=" + tablePath,
-		"KOS_FILEMANAGER_KUBECONFIG=" + kubeconfigOf(t, cluster),
-	}
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
-	if err := command.Start(); err != nil {
-		t.Fatalf("start the process: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = command.Process.Kill()
-		_, _ = command.Process.Wait()
+// TestServe__refusesToStartWithoutInjection checks that a half-wired deployment
+// ends instead of serving with an authorization input left out.
+func TestServe__refusesToStartWithoutInjection(t *testing.T) {
+	listen, called := listenerSink()
+	err := serveWithin(t, 5*time.Second, func() error {
+		return serve(context.Background(), deploymentInputs(nil), handlerOf(t), listen)
 	})
-	base := "http://" + address
-	waitForHealth(t, base+"/healthz", &stderr)
-	status, body := call(t, base+"/files/window", value)
-	if status != http.StatusOK {
-		t.Fatalf("window = %d %v, want 200", status, body)
+	if err == nil {
+		t.Fatalf("serve = no error, want a refusal")
 	}
-	items, _ := body["volumes"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("volumes = %v, want the account's one volume", body["volumes"])
-	}
-	entry, _ := items[0].(map[string]any)
-	if entry["name"] != "alice-data" {
-		t.Fatalf("volume = %v, want alice-data", entry)
-	}
-	// A value the host never published stays unauthenticated.
-	if status, _ := call(t, base+"/files/window", "forged-value"); status != http.StatusUnauthorized {
-		t.Fatalf("forged token = %d, want 401", status)
-	}
-}
-
-// waitForHealth polls the health route until the process answers or it exits.
-func waitForHealth(t *testing.T, url string, stderr *bytes.Buffer) {
-	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		response, err := http.Get(url)
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode == http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("the process never answered %s: %s", url, stderr.String())
-}
-
-// call sends one window read with a bearer token.
-func call(t *testing.T, url, token string) (int, map[string]any) {
-	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatalf("build the request: %v", err)
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("send the request: %v", err)
-	}
-	defer response.Body.Close()
-	raw, _ := io.ReadAll(response.Body)
-	decoded := map[string]any{}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &decoded); err != nil {
-			t.Fatalf("decode %q: %v", raw, err)
+	for _, name := range []string{dataplane.EnvVolumeRoot, dataplane.EnvTokenTable} {
+		if !strings.Contains(err.Error(), name) {
+			t.Fatalf("serve = %v, want it to name %s", err, name)
 		}
 	}
-	return response.StatusCode, decoded
+	requireNoListenerCall(t, called)
 }
 
-// kubeconfigOf writes the test cluster's credentials as the file the process
-// reads, so the deployment injects cluster access the way a manifest does.
-func kubeconfigOf(t *testing.T, cluster *harness.Cluster) string {
-	t.Helper()
-	config := clientcmdapi.Config{
-		Clusters: map[string]*clientcmdapi.Cluster{
-			"test": {Server: cluster.Config.Host, CertificateAuthorityData: cluster.Config.CAData},
-		},
-		AuthInfos: map[string]*clientcmdapi.AuthInfo{
-			"test": {Token: cluster.Config.BearerToken, ClientCertificateData: cluster.Config.CertData,
-				ClientKeyData: cluster.Config.KeyData},
-		},
-		Contexts: map[string]*clientcmdapi.Context{
-			"test": {Cluster: "test", AuthInfo: "test"},
-		},
-		CurrentContext: "test",
+// TestServe__reportsRefusedClusterCredentials checks that a host with neither a
+// kubeconfig nor a service account ends the process with the assembly's refusal
+// instead of serving unauthenticated.
+func TestServe__reportsRefusedClusterCredentials(t *testing.T) {
+	refusal := errors.New("dataplane: refusing to start: no " + dataplane.EnvKubeconfig +
+		" and no in-cluster service account: no service account token")
+	build := func(dataplane.Deployment) (http.Handler, error) { return nil, refusal }
+	listen, called := listenerSink()
+
+	err := serveWithin(t, 5*time.Second, func() error {
+		return serve(context.Background(), deploymentInputs(servingInputs()), build, listen)
+	})
+	if !errors.Is(err, refusal) {
+		t.Fatalf("serve = %v, want the assembly's refusal %v", err, refusal)
 	}
-	path := filepath.Join(t.TempDir(), "kubeconfig")
-	if err := clientcmd.WriteToFile(config, path); err != nil {
-		t.Fatalf("write the kubeconfig: %v", err)
-	}
-	return path
+	requireNoListenerCall(t, called)
 }
 
-// freeAddress reserves one loopback port for a case's process.
-func freeAddress(t *testing.T) string {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve an address: %v", err)
+// TestServe__reportsTheListenFailure checks that an address the host will not
+// bind ends the process with that failure instead of being retried on another
+// port.
+func TestServe__reportsTheListenFailure(t *testing.T) {
+	bindFailure := errors.New("listen tcp 127.0.0.1:0: bind: address already in use")
+	listen := func(*http.Server) error { return bindFailure }
+
+	err := serveWithin(t, 5*time.Second, func() error {
+		return serve(context.Background(), deploymentInputs(servingInputs()), handlerOf(t), listen)
+	})
+	if !errors.Is(err, bindFailure) {
+		t.Fatalf("serve = %v, want the bind failure %v", err, bindFailure)
 	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("release the address: %v", err)
+}
+
+// TestServe__stopsWhenTheContextIsCancelled checks the graceful path: a
+// cancelled context shuts the server down and ends the process without an
+// error.
+func TestServe__stopsWhenTheContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	shutDown := make(chan struct{})
+	listen := func(server *http.Server) error {
+		server.RegisterOnShutdown(func() { close(shutDown) })
+		close(started)
+		<-shutDown
+		return http.ErrServerClosed
 	}
-	return address
+
+	result := make(chan error, 1)
+	go func() { result <- serve(ctx, deploymentInputs(servingInputs()), handlerOf(t), listen) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serve never reached the listener")
+	}
+	cancel()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("serve after the cancellation = %v, want a clean stop", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serve did not stop after the cancellation")
+	}
+	// The server closes the shutdown hook from its own goroutine, so give it a
+	// bounded moment to run rather than reading it once.
+	select {
+	case <-shutDown:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serve returned without shutting the server down")
+	}
 }

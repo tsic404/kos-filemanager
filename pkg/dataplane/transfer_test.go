@@ -23,15 +23,8 @@ func transferCall(t *testing.T, plane *dataPlane, method, path, body string) (in
 // transferResponse sends one request with a body and reports the answer whole.
 func transferResponse(t *testing.T, plane *dataPlane, method, path, body string) (int, http.Header, map[string]any) {
 	t.Helper()
-	request, err := http.NewRequest(method, plane.server.URL+path, strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("build the request: %v", err)
-	}
-	request.Header.Set("Authorization", "Bearer alice-token")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("call %s %s: %v", method, path, err)
-	}
+	response := plane.do(method, path, strings.NewReader(body),
+		map[string]string{"Authorization": "Bearer alice-token"})
 	defer response.Body.Close()
 	answer := map[string]any{}
 	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
