@@ -30,6 +30,8 @@ KOS 系统应用：授权卷内的文件浏览与传输。窗口在授权卷内�
 
    产出 `dist/kos-filemanager-<version>.tar.gz` 与同名 `.digest`。
 
+   合入 `main` 或推送 `v*` 标签后，CI 的 `publish` 作业把同一包与 `.digest` 发布到 `ghcr.io/tsic404/kos-filemanager`（标签 `main`、`sha-<提交短码>` 或标签名），可用 `oras pull ghcr.io/tsic404/kos-filemanager:<tag>` 取回。
+
 2. 把包放到控制面节点的 `/var/lib/kosd/packages`，按包摘要创建 `SystemComponent`：
 
    ```yaml

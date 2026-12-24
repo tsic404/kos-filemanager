@@ -10,6 +10,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -56,3 +57,56 @@ jobs:
 
       - name: Contract integration cases
         run: make integration
+
+  # Publish the package the check job verified, so an install document can name
+  # a pullable address and a digest that matches a local build.
+  publish:
+    name: Publish the extension package
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build the extension package
+        run: make package
+
+      - uses: oras-project/setup-oras@v2
+
+      - name: Publish the package and its digest
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/tsic404/kos-filemanager"
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main "sha-${GITHUB_SHA::7}") ;;
+            refs/tags/v*) tags=("$GITHUB_REF_NAME") ;;
+            *) echo "not a publish ref: $GITHUB_REF"; exit 0 ;;
+          esac
+          printf '%s' "$GHCR_TOKEN" | oras login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          cd dist
+          layers=()
+          for file in *; do
+            [ -f "$file" ] || continue
+            case "$file" in
+              *.digest) layers+=("$file:text/plain") ;;
+              *) layers+=("$file:application/octet-stream") ;;
+            esac
+          done
+          if [ "${#layers[@]}" -lt 2 ]; then
+            echo "expected the package and its digest in dist, found: ${layers[*]:-}" >&2
+            exit 1
+          fi
+          for tag in "${tags[@]}"; do
+            oras push "${image}:${tag}" "${layers[@]}"
+          done
