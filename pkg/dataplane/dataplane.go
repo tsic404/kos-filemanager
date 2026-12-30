@@ -19,7 +19,6 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,9 +36,12 @@ const (
 	// a window that is gone (KOSD-C-75).
 	CodeTokenInvalid = "token_invalid"
 	// CodeServiceUnavailable answers a token whose validity cannot be
-	// determined right now: a table that is missing or cannot be decoded is not
-	// a refusal of the token (KOSD-C-86).
+	// determined right now: an unreachable, refused or unconfirmable private
+	// verification channel is not a refusal of the token (KOSD-C-131).
 	CodeServiceUnavailable = "service_unavailable"
+	// CodeOriginForbidden refuses a request whose origin is not the entry
+	// origin, or a non-GET/HEAD request that omits it (KOSD-C-130).
+	CodeOriginForbidden = "origin_forbidden"
 	// CodeTokenForeignApp refuses a token minted for another application.
 	CodeTokenForeignApp = "token_foreign_app"
 	// CodeVolumeNotFound refuses a volume the cluster does not hold.
@@ -67,10 +69,11 @@ type Binding struct {
 	ExpiresAt time.Time
 }
 
-// Authenticator resolves one application token. The window host that minted the
-// token is its only issuer, so it is also the only verifier (KOSD-C-75).
+// Authenticator resolves one application token. A standalone deployment asks
+// the control plane's private per-request verification entry (KOSD-C-131); an
+// in-process window host resolves it against the tokens it minted (KOSD-C-75).
 type Authenticator interface {
-	Authenticate(value string) (Binding, error)
+	Authenticate(ctx context.Context, value string) (Binding, error)
 }
 
 // ObservedVolume is one volume read from its source and the moment the source
@@ -101,6 +104,10 @@ type PreferenceSource interface {
 type Config struct {
 	// Tokens verifies the application tokens every request carries; required.
 	Tokens Authenticator
+	// EntryOrigin is the window entry's origin. When set, requests from any
+	// other origin, and non-GET/HEAD requests without one, are refused before
+	// any token check (KOSD-C-130).
+	EntryOrigin string
 	// Volumes reads the volume objects; required.
 	Volumes VolumeSource
 	// Preferences reads the account's preferences; nil serves the defaults.
@@ -117,6 +124,7 @@ type Config struct {
 // Service is the file manager's data plane.
 type Service struct {
 	tokens      Authenticator
+	entryOrigin string
 	volumes     VolumeSource
 	preferences PreferenceSource
 	roots       VolumeRoots
@@ -137,12 +145,20 @@ func New(config Config) (*Service, error) {
 	}
 	service := &Service{
 		tokens:      config.Tokens,
+		entryOrigin: "",
 		volumes:     config.Volumes,
 		preferences: config.Preferences,
 		roots:       config.Roots,
 		log:         config.Log,
 		now:         config.Now,
 		transfers:   map[string]*transfer{},
+	}
+	if config.EntryOrigin != "" {
+		origin, ok := canonicalOrigin(config.EntryOrigin)
+		if !ok {
+			return nil, errors.New("dataplane: EntryOrigin is not an origin")
+		}
+		service.entryOrigin = origin
 	}
 	if service.log == nil {
 		service.log = slog.New(slog.DiscardHandler)
@@ -184,7 +200,19 @@ func (s *Service) Handler() http.Handler {
 	mux.Handle("POST /files/volumes/{namespace}/{name}/copy", s.authorize(http.HandlerFunc(s.handleCopy)))
 	mux.Handle("POST /files/volumes/{namespace}/{name}/move", s.authorize(http.HandlerFunc(s.handleMove)))
 	mux.Handle("POST /files/volumes/{namespace}/{name}/delete", s.authorize(http.HandlerFunc(s.handleDelete)))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !validRequestPath(r) {
+			writeFailure(w, http.StatusBadRequest, CodePathInvalid, "请求路径不合法")
+			return
+		}
+		if r.Method == http.MethodOptions {
+			if r.URL.Path == product.HealthPath || len(r.URL.Path) >= 7 && r.URL.Path[:7] == "/files/" {
+				s.servePreflight(w, r)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type bindingKey struct{}
@@ -194,24 +222,33 @@ type bindingKey struct{}
 // identity of this service (KOSD-C-75).
 func (s *Service) authorize(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value, carried := bearerToken(r.Header.Get("Authorization"))
+		if !s.allowsOrigin(w, r) {
+			return
+		}
+		value, carried := parseBearer(r.Header.Values("Authorization"))
 		if !carried {
 			writeFailure(w, http.StatusUnauthorized, CodeUnauthenticated,
 				"数据面只接受窗口实例的应用令牌，请重新打开窗口")
 			return
 		}
-		binding, err := s.tokens.Authenticate(value)
+		binding, err := s.tokens.Authenticate(r.Context(), value)
 		if err != nil {
-			if errors.Is(err, ErrTableUnavailable) {
+			if errors.Is(err, ErrTokenInvalid) {
+				writeFailure(w, http.StatusUnauthorized, CodeTokenInvalid,
+					"应用令牌已失效，请重新打开窗口")
+				return
+			}
+			if errors.Is(err, ErrVerifyUnavailable) {
 				writeFailure(w, http.StatusServiceUnavailable, CodeServiceUnavailable,
 					"无法确定应用令牌的有效性，请稍后重试")
 				return
 			}
-			writeFailure(w, http.StatusUnauthorized, CodeTokenInvalid,
-				"应用令牌已失效，请重新打开窗口")
+			s.log.Warn("verify the application token", "error", err)
+			writeFailure(w, http.StatusServiceUnavailable, CodeServiceUnavailable,
+				"无法确定应用令牌的有效性，请稍后重试")
 			return
 		}
-		if binding.AppID != product.AppID {
+		if binding.AppID != "" && binding.AppID != product.AppID {
 			writeFailure(w, http.StatusForbidden, CodeTokenForeignApp,
 				"应用令牌不属于本应用")
 			return
@@ -299,19 +336,6 @@ func (s *Service) accountPreferences(ctx context.Context, account string) (map[s
 		return map[string]string{}, nil
 	}
 	return s.preferences.Preferences(ctx, account)
-}
-
-// bearerToken reads one Bearer credential. A request that carries anything
-// else in the header is treated as carrying no token.
-func bearerToken(header string) (string, bool) {
-	scheme, value, found := strings.Cut(header, " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	if value == "" || strings.ContainsAny(value, " \t") {
-		return "", false
-	}
-	return value, true
 }
 
 // bindingOf returns the resolved token binding of one request.

@@ -76,6 +76,13 @@ func TestRuntimeTargetsThePackagedApplication(t *testing.T) {
 	if got := runtime.Application["metadata"].(map[string]any)["namespace"]; got != "team" {
 		t.Fatalf("application namespace = %v, want team", got)
 	}
+	spec := runtime.Application["spec"].(map[string]any)
+	if spec["definitionRef"] != application.ID {
+		t.Fatalf("application definitionRef = %v, want %q", spec["definitionRef"], application.ID)
+	}
+	if spec["namespace"] != "team" {
+		t.Fatalf("application target namespace = %v, want team", spec["namespace"])
+	}
 	if _, err := RuntimeFor(application, ""); err == nil {
 		t.Fatal("a runtime document without a namespace was accepted")
 	}

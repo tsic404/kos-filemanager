@@ -45,9 +45,9 @@ func deploymentInputs(values map[string]string) func(string) string {
 // injects.
 func servingInputs() map[string]string {
 	return map[string]string{
-		dataplane.EnvAddr:       "127.0.0.1:0",
-		dataplane.EnvVolumeRoot: "/volumes",
-		dataplane.EnvTokenTable: "/tokens.json",
+		dataplane.EnvAddr:                  "127.0.0.1:0",
+		dataplane.EnvVolumeRoot:            "/volumes",
+		dataplane.EnvWindowVerificationDir: "/window-verification",
 	}
 }
 
@@ -92,7 +92,7 @@ func TestServe__refusesToStartWithoutInjection(t *testing.T) {
 	if err == nil {
 		t.Fatalf("serve = no error, want a refusal")
 	}
-	for _, name := range []string{dataplane.EnvVolumeRoot, dataplane.EnvTokenTable} {
+	for _, name := range []string{dataplane.EnvVolumeRoot, dataplane.EnvWindowVerificationDir} {
 		if !strings.Contains(err.Error(), name) {
 			t.Fatalf("serve = %v, want it to name %s", err, name)
 		}

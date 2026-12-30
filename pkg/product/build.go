@@ -61,7 +61,11 @@ func Build(origin string) (packaging.Package, []byte, error) {
 	if err := checkEntryCarried(entry, assets); err != nil {
 		return packaging.Package{}, nil, err
 	}
-	return packaging.Pack(Declaration(entry), assets)
+	declaration, err := Declaration(entry)
+	if err != nil {
+		return packaging.Package{}, nil, err
+	}
+	return packaging.Pack(declaration, assets)
 }
 
 // Entry turns the build origin into the entry address the manifest declares.

@@ -1,6 +1,8 @@
 package dataplane
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
@@ -22,13 +24,16 @@ type AppHost struct {
 }
 
 // Authenticate resolves one token to its binding.
-func (a AppHost) Authenticate(value string) (Binding, error) {
+func (a AppHost) Authenticate(_ context.Context, value string) (Binding, error) {
 	if a.Host == nil {
 		return Binding{}, fmt.Errorf("dataplane: no application host is configured")
 	}
 	binding, err := a.Host.Authenticate(value)
 	if err != nil {
-		return Binding{}, err
+		if errors.Is(err, apphost.ErrTokenInvalid) {
+			return Binding{}, fmt.Errorf("%w: %v", ErrTokenInvalid, err)
+		}
+		return Binding{}, fmt.Errorf("%w: %v", ErrVerifyUnavailable, err)
 	}
 	return Binding{
 		AppID:     binding.AppID,

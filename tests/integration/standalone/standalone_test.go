@@ -15,12 +15,19 @@ package standalone
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,7 +120,8 @@ func launch(t *testing.T, env []string, address, token string) *process {
 }
 
 // startProcess starts the built command against a real API server, a real
-// volume directory and a published token table, then waits until it answers.
+// volume directory and a private mutual-TLS verification entry, then waits
+// until it answers (KOSD-C-131).
 func startProcess(t *testing.T) *process {
 	t.Helper()
 	cluster := harness.Start(t)
@@ -125,33 +133,102 @@ func startProcess(t *testing.T) *process {
 		t.Fatalf("create the volume directory: %v", err)
 	}
 	value := "delivered-token-value"
-	sum := sha256.Sum256([]byte(value))
-	tablePath := filepath.Join(t.TempDir(), "tokens.json")
-	encoded, err := json.Marshal(map[string]any{"tokens": []map[string]any{{
-		"digest":    hex.EncodeToString(sum[:]),
-		"appId":     "kos-filemanager",
-		"account":   "alice",
-		"windowId":  "window-1",
-		"expiresAt": time.Now().Add(10 * time.Minute),
-	}}})
-	if err != nil {
-		t.Fatalf("encode the token table: %v", err)
-	}
-	if err := os.WriteFile(tablePath, encoded, 0o600); err != nil {
-		t.Fatalf("write the token table: %v", err)
-	}
+	verificationDir := verificationIdentity(t, value)
 
 	address := freeAddress(t)
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"KOS_FILEMANAGER_ADDR=" + address,
 		"KOS_FILEMANAGER_VOLUME_ROOT=" + root,
-		"KOS_FILEMANAGER_TOKEN_TABLE=" + tablePath,
+		"KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR=" + verificationDir,
+		"KOS_FILEMANAGER_ENTRY_ORIGIN=https://filemanager.kos.local",
 		"KOS_FILEMANAGER_KUBECONFIG=" + kubeconfigOf(t, cluster),
 	}
 	running := launch(t, env, address, value)
 	waitForHealth(t, running)
 	return running
+}
+
+// verificationIdentity runs a private HTTPS entry that requires a client
+// certificate and answers the one live token, then writes the delivered
+// identity files the process reads.
+func verificationIdentity(t *testing.T, liveToken string) string {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate the authority key: %v", err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-window-verification-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create the authority certificate: %v", err)
+	}
+	caCertificate, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse the authority certificate: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	issue := func(commonName string, dnsNames []string, ips []net.IP, usages []x509.ExtKeyUsage) ([]byte, []byte, tls.Certificate) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate the leaf key: %v", err)
+		}
+		template := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: commonName},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: usages, DNSNames: dnsNames, IPAddresses: ips,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, caCertificate, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create the leaf certificate: %v", err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("encode the leaf key: %v", err)
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("load the leaf pair: %v", err)
+		}
+		return certPEM, keyPEM, pair
+	}
+	_, _, serverPair := issue("verification-server", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	clientCertPEM, clientKeyPEM, _ := issue("kos-filemanager", nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("the authority certificate did not load into a pool")
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer "+liveToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"account":"alice","windowId":"window-1"}`))
+	}))
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{serverPair},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool,
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	directory := t.TempDir()
+	for name, content := range map[string][]byte{
+		"tls.crt": clientCertPEM, "tls.key": clientKeyPEM, "ca.crt": caPEM, "address": []byte(server.URL),
+	} {
+		if err := os.WriteFile(filepath.Join(directory, name), content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	return directory
 }
 
 // TestProcess__servesAnAuthorizedVolume reads the volume list the way a window

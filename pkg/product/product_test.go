@@ -111,7 +111,10 @@ func TestDeclarationNamesThePreferencesAndReadScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("entry: %v", err)
 	}
-	declaration := product.Declaration(entry)
+	declaration, err := product.Declaration(entry)
+	if err != nil {
+		t.Fatalf("declare the product: %v", err)
+	}
 	contributions, _ := declaration["contributions"].(map[string]any)
 	preferences, _ := contributions["preferences"].([]any)
 	if len(preferences) != 1 {
@@ -154,11 +157,18 @@ func TestDeclarationNamesThePreferencesAndReadScope(t *testing.T) {
 		t.Fatalf("packaged read scope = %+v, want the volume class", pkg.Manifest.Permissions[0].ReadScope)
 	}
 
-	if len(pkg.Manifest.Retention) != 1 {
-		t.Fatalf("declared retention = %+v, want the preference data's fate", pkg.Manifest.Retention)
+	if len(pkg.Manifest.Retention) != 2 {
+		t.Fatalf("declared retention = %+v, want the preference and catalogue source fates", pkg.Manifest.Retention)
 	}
-	if entry := pkg.Manifest.Retention[0]; entry.Resource != "preferences" || entry.Keep {
-		t.Fatalf("retention = %+v, want the preference data deleted at uninstall", entry)
+	retention := map[string]bool{}
+	for _, entry := range pkg.Manifest.Retention {
+		retention[entry.Resource] = entry.Keep
+	}
+	if keep, found := retention["preferences"]; !found || keep {
+		t.Fatalf("retention = %+v, want the preference data deleted at uninstall", pkg.Manifest.Retention)
+	}
+	if keep, found := retention["catalogueSources"]; !found || keep {
+		t.Fatalf("retention = %+v, want the catalogue source deleted at uninstall", pkg.Manifest.Retention)
 	}
 }
 
@@ -207,7 +217,10 @@ func TestDeclarationRejectsAnUnknownManifestField(t *testing.T) {
 	if err != nil {
 		t.Fatalf("entry: %v", err)
 	}
-	declaration := product.Declaration(entry)
+	declaration, err := product.Declaration(entry)
+	if err != nil {
+		t.Fatalf("declare the product: %v", err)
+	}
 	declaration["hiddenField"] = "not a contract field"
 	result := manifest.ValidateExtensionManifest(declaration)
 	if result.OK() {

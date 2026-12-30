@@ -50,7 +50,10 @@ func RuntimeFor(application manifest.AppManifest, namespace string) (Runtime, er
 			"apiVersion": apiVersion,
 			"kind":       "Application",
 			"metadata":   metadata,
-			"spec":       map[string]any{},
+			"spec": map[string]any{
+				"definitionRef": application.ID,
+				"namespace":     namespace,
+			},
 		},
 		Endpoint: map[string]any{
 			"apiVersion": apiVersion,

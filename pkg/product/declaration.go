@@ -37,12 +37,17 @@ func App(entry string) map[string]any {
 //
 // The exposed-volume reference is a preference, not a grant: the data plane
 // authorizes by volume owner (KOSD-C-60, FILE-C-1), so no setting widens it.
-func Declaration(entry string) map[string]any {
+func Declaration(entry string) (map[string]any, error) {
+	catalogueSource, err := CatalogueSource(entry)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"identifier":       Identifier,
 		"version":          Version,
 		"frameworkVersion": FrameworkVersion,
 		"contributions": map[string]any{
+			"catalogueSources": []any{catalogueSource},
 			"preferences": []any{
 				map[string]any{"id": PreferenceDomain, "keys": anyPreferences()},
 			},
@@ -61,8 +66,9 @@ func Declaration(entry string) map[string]any {
 		"configuration": map[string]any{},
 		"retention": []any{
 			map[string]any{"resource": "preferences", "keep": false},
+			map[string]any{"resource": "catalogueSources", "keep": false},
 		},
-	}
+	}, nil
 }
 
 // BackendHealth is the absolute health address of the declared backend: the

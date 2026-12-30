@@ -33,10 +33,10 @@ const (
 // tokens is a token registry that answers exactly the values it holds.
 type tokens map[string]dataplane.Binding
 
-func (t tokens) Authenticate(value string) (dataplane.Binding, error) {
+func (t tokens) Authenticate(_ context.Context, value string) (dataplane.Binding, error) {
 	binding, ok := t[value]
 	if !ok {
-		return dataplane.Binding{}, errors.New("application token is expired or revoked")
+		return dataplane.Binding{}, dataplane.ErrTokenInvalid
 	}
 	return binding, nil
 }
