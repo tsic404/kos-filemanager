@@ -183,14 +183,13 @@ kubectl --kubeconfig "$KFM_KC" get namespace "$KFM_NS" 2>&1 | tail -1
 if [ -e "$KFM_RUN" ]; then echo "目录仍在：$KFM_RUN"; else echo "目录已移除"; fi
 ```
 
-2. 生成一次性测试令牌并写令牌表。生产环境由窗口宿主发布该表；这里只用于本地验证。把明文令牌存在本轮私有目录里，供终端 B 直接读取（它不跨终端）：
+2. 取得窗口令牌与已批准的校验身份。令牌来自窗口宿主打开的窗口；安装方用 `kosadm window-verification approve <system-component-uid> <package-digest> <app-id> <application-uid>` 批准该后端，并把交付的 Secret（`tls.crt`、`tls.key`、`ca.crt`、`address`）挂载到本轮私有目录，供终端 A 的数据面使用（`KOSD-C-131`）。把明文令牌存在本轮私有目录里，供终端 B 直接读取（它不跨终端）：
 
    ```sh
-   TOKEN="$(head -c 24 /dev/urandom | base64 | tr -d '\n=/+')"
+   TOKEN="<窗口宿主交付的窗口令牌>"
    printf '%s' "$TOKEN" > "$KFM_RUN/token"          # 明文令牌，终端 B 用它构造鉴权头
-   DIGEST="$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)"
-   printf '{"tokens":[{"digest":"%s","appId":"kos-filemanager","account":"alice","windowId":"kfm-smoke-window","expiresAt":"2030-01-01T00:00:00Z"}]}\n' \
-     "$DIGEST" > "$KFM_RUN/tokens.json"
+   mkdir -p "$KFM_RUN/window-verification"
+   # 把 approve 交付的 tls.crt、tls.key、ca.crt、address 放进 $KFM_RUN/window-verification
    ```
 
 3. **终端 A** 启动数据面。把第 1 步打印的 `KFM_ID`、`KFM_RUN`、`KFM_NS` 与同一份测试 kubeconfig 抄进来；可执行文件写在本轮私有目录里，前台运行，退出由你在这里 `Ctrl-C`：
@@ -204,7 +203,8 @@ if [ -e "$KFM_RUN" ]; then echo "目录仍在：$KFM_RUN"; else echo "目录已�
    go build -o "$KFM_RUN/dataplane" ./cmd/kos-filemanager-dataplane
    KOS_FILEMANAGER_ADDR=127.0.0.1:8088 \
    KOS_FILEMANAGER_VOLUME_ROOT="$KFM_RUN/volumes" \
-   KOS_FILEMANAGER_TOKEN_TABLE="$KFM_RUN/tokens.json" \
+   KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR="$KFM_RUN/window-verification" \
+   KOS_FILEMANAGER_ENTRY_ORIGIN="https://filemanager.kos.local" \
    KOS_FILEMANAGER_KUBECONFIG="$KFM_KC" \
    "$KFM_RUN/dataplane"
    ```

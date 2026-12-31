@@ -1,12 +1,12 @@
 # The file manager's data plane as its own process (KOSD-NG-10).
 #
 # The service reads volumes from the cluster with its own credentials and
-# verifies window application tokens against the digest table the window host
-# publishes. The console BFF holds neither the credentials nor a copy of the
-# table (KOSD-C-12).
+# verifies window application tokens per request against the control plane's
+# private mutual-TLS entry (KOSD-C-12, KOSD-C-131). The console BFF holds
+# neither the credentials nor the verification identity.
 #
 # Both authorization inputs are required: the process refuses to start without
-# KOS_FILEMANAGER_VOLUME_ROOT and KOS_FILEMANAGER_TOKEN_TABLE.
+# KOS_FILEMANAGER_VOLUME_ROOT and KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -42,8 +42,10 @@ spec:
               value: ":8080"
             - name: KOS_FILEMANAGER_VOLUME_ROOT
               value: /volumes
-            - name: KOS_FILEMANAGER_TOKEN_TABLE
-              value: /run/kos/app-tokens/tokens.json
+            - name: KOS_FILEMANAGER_ENTRY_ORIGIN
+              value: https://filemanager.kos.local
+            - name: KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR
+              value: /var/run/kos/window-verification
           readinessProbe:
             httpGet:
               path: /healthz
@@ -70,8 +72,8 @@ spec:
             - name: volumes
               mountPath: /volumes
               readOnly: false
-            - name: app-tokens
-              mountPath: /run/kos/app-tokens
+            - name: window-verification
+              mountPath: /var/run/kos/window-verification
               readOnly: true
       volumes:
         # One host directory per volume, named <namespace>/<name>; the data
@@ -80,12 +82,12 @@ spec:
           hostPath:
             path: /var/lib/kos/volumes
             type: Directory
-        # The window host publishes this table; it carries digests only, never
-        # a usable token value (KOSD-C-14).
-        - name: app-tokens
-          hostPath:
-            path: /var/lib/kos/app-tokens
-            type: Directory
+        # The installation delivers this dedicated client identity, the server
+        # trust material and the private verification address after it approves
+        # the backend (KOSD-C-131).
+        - name: window-verification
+          secret:
+            secretName: kos-filemanager-window-verification
 ---
 apiVersion: v1
 kind: Service

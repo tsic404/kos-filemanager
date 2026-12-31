@@ -10,6 +10,8 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/tsic404/kos-filemanager/pkg/product"
 )
 
 // Environment variables the standalone service reads. The data plane holds its
@@ -19,8 +21,16 @@ const (
 	EnvAddr = "KOS_FILEMANAGER_ADDR"
 	// EnvVolumeRoot is the directory the volume mounts live under.
 	EnvVolumeRoot = "KOS_FILEMANAGER_VOLUME_ROOT"
-	// EnvTokenTable is the digest table the window host publishes.
-	EnvTokenTable = "KOS_FILEMANAGER_TOKEN_TABLE"
+	// EnvVolumeNamespace bounds the Volume API reads; empty reads every
+	// namespace, and the installed application sets its own namespace.
+	EnvVolumeNamespace = "KOS_FILEMANAGER_VOLUME_NAMESPACE"
+	// EnvWindowVerificationDir is the directory the installation delivers the
+	// dedicated client identity, trust material and private verification
+	// address into (KOSD-C-131).
+	EnvWindowVerificationDir = "KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR"
+	// EnvEntryOrigin is the window entry's origin; empty uses the product's
+	// declared default.
+	EnvEntryOrigin = "KOS_FILEMANAGER_ENTRY_ORIGIN"
 	// EnvKubeconfig is the cluster credentials file; empty means in-cluster.
 	EnvKubeconfig = "KOS_FILEMANAGER_KUBECONFIG"
 	// DefaultAddr is the listen address when none is injected.
@@ -35,8 +45,13 @@ type Deployment struct {
 	Addr string
 	// VolumeRoot is the directory the volume mounts live under; required.
 	VolumeRoot string
-	// TokenTable is the published digest table; required.
-	TokenTable string
+	// VolumeNamespace bounds the Volume API reads; empty reads every namespace.
+	VolumeNamespace string
+	// WindowVerificationDir holds the delivered mTLS identity, authority and
+	// private verification address; required.
+	WindowVerificationDir string
+	// EntryOrigin is the window entry's origin; empty uses the product default.
+	EntryOrigin string
 	// Kubeconfig is the cluster credentials file; empty means in-cluster.
 	Kubeconfig string
 	// Log records failures; nil discards them.
@@ -50,20 +65,25 @@ type Deployment struct {
 // refuses to start instead of serving without an injection.
 func FromEnvironment(getenv func(string) string) (Deployment, error) {
 	deployment := Deployment{
-		Addr:       strings.TrimSpace(getenv(EnvAddr)),
-		VolumeRoot: strings.TrimSpace(getenv(EnvVolumeRoot)),
-		TokenTable: strings.TrimSpace(getenv(EnvTokenTable)),
-		Kubeconfig: strings.TrimSpace(getenv(EnvKubeconfig)),
+		Addr:                  strings.TrimSpace(getenv(EnvAddr)),
+		VolumeRoot:            strings.TrimSpace(getenv(EnvVolumeRoot)),
+		VolumeNamespace:       strings.TrimSpace(getenv(EnvVolumeNamespace)),
+		WindowVerificationDir: strings.TrimSpace(getenv(EnvWindowVerificationDir)),
+		EntryOrigin:           strings.TrimSpace(getenv(EnvEntryOrigin)),
+		Kubeconfig:            strings.TrimSpace(getenv(EnvKubeconfig)),
 	}
 	if deployment.Addr == "" {
 		deployment.Addr = DefaultAddr
+	}
+	if deployment.EntryOrigin == "" {
+		deployment.EntryOrigin = product.DefaultEntryOrigin
 	}
 	var missing []string
 	if deployment.VolumeRoot == "" {
 		missing = append(missing, EnvVolumeRoot)
 	}
-	if deployment.TokenTable == "" {
-		missing = append(missing, EnvTokenTable)
+	if deployment.WindowVerificationDir == "" {
+		missing = append(missing, EnvWindowVerificationDir)
 	}
 	if len(missing) > 0 {
 		return Deployment{}, fmt.Errorf("dataplane: refusing to start: %s must be injected",
@@ -85,13 +105,17 @@ func newStandalone(deployment Deployment, inCluster func() (*rest.Config, error)
 	if deployment.VolumeRoot == "" {
 		return nil, fmt.Errorf("dataplane: refusing to start: %s must be injected", EnvVolumeRoot)
 	}
-	if deployment.TokenTable == "" {
-		return nil, fmt.Errorf("dataplane: refusing to start: %s must be injected", EnvTokenTable)
+	if deployment.WindowVerificationDir == "" {
+		return nil, fmt.Errorf("dataplane: refusing to start: %s must be injected", EnvWindowVerificationDir)
 	}
 	if err := requireDirectory(EnvVolumeRoot, deployment.VolumeRoot); err != nil {
 		return nil, err
 	}
-	if err := requireFile(EnvTokenTable, deployment.TokenTable); err != nil {
+	if err := requireDirectory(EnvWindowVerificationDir, deployment.WindowVerificationDir); err != nil {
+		return nil, err
+	}
+	verification, err := WindowVerificationFromDirectory(deployment.WindowVerificationDir, deployment.Now)
+	if err != nil {
 		return nil, err
 	}
 	config, err := clusterConfig(deployment.Kubeconfig, inCluster)
@@ -103,11 +127,12 @@ func newStandalone(deployment Deployment, inCluster func() (*rest.Config, error)
 		return nil, fmt.Errorf("dataplane: build the cluster client: %w", err)
 	}
 	return New(Config{
-		Tokens:  TokenTable{Path: deployment.TokenTable, Now: deployment.Now},
-		Volumes: ClusterVolumes{Dynamic: client, Now: deployment.Now},
-		Roots:   DirectoryRoots{Base: deployment.VolumeRoot},
-		Log:     deployment.Log,
-		Now:     deployment.Now,
+		Tokens:      verification,
+		EntryOrigin: deployment.EntryOrigin,
+		Volumes:     ClusterVolumes{Dynamic: client, Namespace: deployment.VolumeNamespace, Now: deployment.Now},
+		Roots:       DirectoryRoots{Base: deployment.VolumeRoot},
+		Log:         deployment.Log,
+		Now:         deployment.Now,
 	})
 }
 
@@ -142,7 +167,7 @@ func requireDirectory(name, path string) error {
 	return nil
 }
 
-// requireFile refuses a token table the process cannot read at startup.
+// requireFile refuses a required file the process cannot read at startup.
 func requireFile(name, path string) error {
 	info, err := os.Stat(path)
 	if err != nil {

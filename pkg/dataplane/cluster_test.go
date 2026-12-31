@@ -99,6 +99,34 @@ func TestClusterVolumes__getReportsAMissingVolumeSeparately(t *testing.T) {
 	}
 }
 
+// TestClusterVolumes__namespaceBoundsListAndGet pins the installed backend's
+// least-privilege scope: with a namespace set, list sees only that namespace
+// and a single-volume read outside it is refused before any cluster read.
+func TestClusterVolumes__namespaceBoundsListAndGet(t *testing.T) {
+	source, client := fakeVolumes(func() time.Time { return clusterClock },
+		volumeObject(t, "team", "docs", "alice", "Bound"),
+		volumeObject(t, "other", "foreign", "bob", "Bound"),
+	)
+	source.Namespace = "team"
+	observed, err := source.List(context.Background())
+	if err != nil {
+		t.Fatalf("List = %v, want the team volume", err)
+	}
+	if len(observed) != 1 || observed[0].Volume.Namespace != "team" || observed[0].Volume.Name != "docs" {
+		t.Fatalf("List = %+v, want only team/docs", observed)
+	}
+	if _, found, err := source.Get(context.Background(), "team", "docs"); err != nil || !found {
+		t.Fatalf("Get(team/docs) = %v %v, want the volume", found, err)
+	}
+	before := len(client.Actions())
+	if _, found, err := source.Get(context.Background(), "other", "foreign"); found || !errors.Is(err, ErrVolumeOutOfScope) {
+		t.Fatalf("Get(other/foreign) = %v %v, want ErrVolumeOutOfScope", found, err)
+	}
+	if len(client.Actions()) != before {
+		t.Fatalf("out-of-scope Get made %d cluster actions, want none", len(client.Actions())-before)
+	}
+}
+
 // TestClusterVolumes__refusesAnUnwiredClient checks that a deployment without
 // cluster access answers the reason instead of an empty volume list.
 func TestClusterVolumes__refusesAnUnwiredClient(t *testing.T) {

@@ -28,16 +28,25 @@ var volumeResource = schema.GroupVersionResource{
 type ClusterVolumes struct {
 	// Dynamic reads the volume objects; required.
 	Dynamic dynamic.Interface
+	// Namespace bounds the volume namespace; empty reads every namespace.
+	Namespace string
 	// Now supplies the observation clock; defaults to time.Now.
 	Now func() time.Time
 }
+
+// ErrVolumeOutOfScope marks a volume outside the namespace this backend serves.
+var ErrVolumeOutOfScope = errors.New("dataplane: the volume is outside this backend's namespace")
 
 // List returns every volume the cluster holds. The service filters by owner.
 func (c ClusterVolumes) List(ctx context.Context) ([]ObservedVolume, error) {
 	if c.Dynamic == nil {
 		return nil, errors.New("dataplane: no cluster client is configured")
 	}
-	items, err := c.Dynamic.Resource(volumeResource).List(ctx, metav1.ListOptions{})
+	var resource dynamic.ResourceInterface = c.Dynamic.Resource(volumeResource)
+	if c.Namespace != "" {
+		resource = c.Dynamic.Resource(volumeResource).Namespace(c.Namespace)
+	}
+	items, err := resource.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list volumes: %w", err)
 	}
@@ -57,6 +66,9 @@ func (c ClusterVolumes) List(ctx context.Context) ([]ObservedVolume, error) {
 func (c ClusterVolumes) Get(ctx context.Context, namespace, name string) (ObservedVolume, bool, error) {
 	if c.Dynamic == nil {
 		return ObservedVolume{}, false, errors.New("dataplane: no cluster client is configured")
+	}
+	if c.Namespace != "" && namespace != c.Namespace {
+		return ObservedVolume{}, false, ErrVolumeOutOfScope
 	}
 	object, err := c.Dynamic.Resource(volumeResource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {

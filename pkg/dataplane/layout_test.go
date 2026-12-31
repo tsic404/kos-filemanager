@@ -690,26 +690,33 @@ func TestDirectoryRoots__refusesASegmentThatCouldStepOut(t *testing.T) {
 }
 
 // TestBearerToken__readsOneBearerValue checks the one credential shape this
-// service accepts (KOSD-C-75).
+// service accepts: a single RFC 6750 Bearer value, with one or more spaces and
+// the allowed token characters (KOSD-C-75, KOSD-C-131).
 func TestBearerToken__readsOneBearerValue(t *testing.T) {
 	testCases := []struct {
-		header string
+		values []string
 		value  string
 		ok     bool
 	}{
-		{header: "Bearer abc123", value: "abc123", ok: true},
-		{header: "bearer abc123", value: "abc123", ok: true},
-		{header: "", ok: false},
-		{header: "Bearer", ok: false},
-		{header: "Bearer ", ok: false},
-		{header: "Basic abc123", ok: false},
-		{header: "Bearer abc 123", ok: false},
-		{header: "Bearer abc\t123", ok: false},
+		{values: []string{"Bearer abc123"}, value: "abc123", ok: true},
+		{values: []string{"bearer abc123"}, value: "abc123", ok: true},
+		{values: []string{"BEARER   abc123"}, value: "abc123", ok: true},
+		{values: []string{"Bearer abc-._~+/=="}, value: "abc-._~+/==", ok: true},
+		{values: []string{"Bearer "}, ok: false},
+		{values: []string{"Bearer"}, ok: false},
+		{values: []string{"Bearer =="}, ok: false},
+		{values: []string{"Basic abc123"}, ok: false},
+		{values: []string{"Bearer abc 123"}, ok: false},
+		{values: []string{"Bearer abc\t123"}, ok: false},
+		{values: []string{"Bearer abc=123"}, ok: false},
+		{values: nil, ok: false},
+		{values: []string{"Bearer a", "Bearer b"}, ok: false},
+		{values: []string{"Bearer abc", "Bearer abc"}, ok: false},
 	}
 	for _, testCase := range testCases {
-		value, ok := bearerToken(testCase.header)
+		value, ok := parseBearer(testCase.values)
 		if ok != testCase.ok || value != testCase.value {
-			t.Fatalf("bearerToken(%q) = %q %v, want %q %v", testCase.header, value, ok, testCase.value, testCase.ok)
+			t.Fatalf("parseBearer(%q) = %q %v, want %q %v", testCase.values, value, ok, testCase.value, testCase.ok)
 		}
 	}
 }

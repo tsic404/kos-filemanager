@@ -203,6 +203,10 @@ func (v *volumeRoot) Close() error { return v.root.Close() }
 func (s *Service) readVolume(ctx context.Context, binding Binding, namespace, name string) (ListedVolume, *refusal) {
 	observed, found, err := s.volumes.Get(ctx, namespace, name)
 	if err != nil {
+		if errors.Is(err, ErrVolumeOutOfScope) {
+			return ListedVolume{}, &refusal{http.StatusForbidden, CodeVolumeUnauthorized,
+				"卷 " + namespace + "/" + name + " 不在本账号的授权范围"}
+		}
 		s.log.Warn("read the volume", "volume", namespace+"/"+name, "error", err)
 		return ListedVolume{}, &refusal{http.StatusServiceUnavailable, CodeVolumesUnreadable, "读取卷失败，请稍后重试"}
 	}
