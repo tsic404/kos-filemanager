@@ -119,6 +119,9 @@ type Config struct {
 	Log *slog.Logger
 	// Now supplies the response clock; defaults to time.Now.
 	Now func() time.Time
+	// Splitter is the deployment-injected KOSD-C-130 snapshot; an unbound
+	// snapshot still serves the business branch and refuses assets with 503.
+	Splitter SplitterConfig
 }
 
 // Service is the file manager's data plane.
@@ -130,6 +133,7 @@ type Service struct {
 	roots       VolumeRoots
 	log         *slog.Logger
 	now         func() time.Time
+	splitter    *assetSplitter
 	// mu guards the transfer sessions this service hands out.
 	mu        sync.Mutex
 	transfers map[string]*transfer
@@ -166,6 +170,7 @@ func New(config Config) (*Service, error) {
 	if service.now == nil {
 		service.now = time.Now
 	}
+	service.splitter = newAssetSplitter(config.Splitter, service.businessHandler())
 	return service, nil
 }
 
@@ -185,6 +190,10 @@ type Window struct {
 // Handler serves the data plane. The paths stay outside /api/v1 because file
 // access is not a control-plane resource API (NG10).
 func (s *Service) Handler() http.Handler {
+	return PublicHandler{public: s.splitter, status: s.splitter.StatusHandler()}
+}
+
+func (s *Service) businessHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+product.HealthPath, s.handleHealth)
 	mux.Handle("GET /files/window", s.authorize(http.HandlerFunc(s.handleWindow)))

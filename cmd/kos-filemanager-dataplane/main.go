@@ -69,19 +69,39 @@ func serve(ctx context.Context, getenv func(string) string,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	answered := make(chan error, 1)
-	go func() { answered <- listen(server) }()
-	log.Info("data plane listens", "address", deployment.Addr, "volumeRoot", deployment.VolumeRoot)
-	select {
-	case err := <-answered:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			return fmt.Errorf("shut down: %w", err)
+	servers := []*http.Server{server}
+	// The readiness endpoint is served only on the private asset-status port;
+	// the public Service keeps routing to the http port alone (KOSD-C-130).
+	if provider, ok := handler.(interface{ StatusHandler() http.Handler }); ok && deployment.AssetStatusAddr != "" {
+		servers = append(servers, &http.Server{
+			Addr:              deployment.AssetStatusAddr,
+			Handler:           provider.StatusHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		})
+	}
+	answered := make(chan error, len(servers))
+	for _, candidate := range servers {
+		go func(target *http.Server) { answered <- listen(target) }(candidate)
+	}
+	log.Info("data plane listens", "address", deployment.Addr,
+		"assetStatusAddress", deployment.AssetStatusAddr, "volumeRoot", deployment.VolumeRoot)
+	for range servers {
+		select {
+		case err := <-answered:
+			if !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+		case <-ctx.Done():
+			shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			for _, candidate := range servers {
+				if err := candidate.Shutdown(shutdown); err != nil {
+					cancel()
+					return fmt.Errorf("shut down: %w", err)
+				}
+			}
+			cancel()
+			return nil
 		}
 	}
 	return nil

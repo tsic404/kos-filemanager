@@ -88,6 +88,11 @@ func TestDefinitionRendersTheBackendAndService(t *testing.T) {
 	deployment := byKind["Deployment"]
 	deploymentSpec, _ := deployment["spec"].(map[string]any)
 	template, _ := deploymentSpec["template"].(map[string]any)
+	templateMetadata, _ := template["metadata"].(map[string]any)
+	annotations, _ := templateMetadata["annotations"].(map[string]any)
+	if annotations["kos.tsic.top/app-assets-splitter"] != "dataplane" {
+		t.Fatalf("pod template annotations = %v, want the dataplane splitter marker", annotations)
+	}
 	podSpec, _ := template["spec"].(map[string]any)
 	if podSpec["serviceAccountName"] != AppID {
 		t.Fatalf("deployment serviceAccountName = %v, want the dedicated %s", podSpec["serviceAccountName"], AppID)
@@ -96,14 +101,38 @@ func TestDefinitionRendersTheBackendAndService(t *testing.T) {
 	container, _ := containers[0].(map[string]any)
 	env, _ := container["env"].([]any)
 	foundVolumeNamespace := false
+	foundAssetStatusPort := false
+	foundAssetStatusAddr := false
+	containerPorts, _ := container["ports"].([]any)
+	for _, raw := range containerPorts {
+		port, _ := raw.(map[string]any)
+		if port["name"] == "asset-status" {
+			foundAssetStatusPort = true
+		}
+	}
 	for _, raw := range env {
 		entry, _ := raw.(map[string]any)
 		if entry["name"] == "KOS_FILEMANAGER_VOLUME_NAMESPACE" && entry["value"] == "team" {
 			foundVolumeNamespace = true
 		}
+		if entry["name"] == "KOS_FILEMANAGER_ASSET_STATUS_ADDR" && entry["value"] == ":"+"8081" {
+			foundAssetStatusAddr = true
+		}
+	}
+	if !foundAssetStatusPort {
+		t.Fatalf("container ports = %v, want the asset-status port", containerPorts)
+	}
+	if !foundAssetStatusAddr {
+		t.Fatalf("deployment env = %v, want the private asset status address", env)
 	}
 	if !foundVolumeNamespace {
 		t.Fatalf("deployment env = %v, want KOS_FILEMANAGER_VOLUME_NAMESPACE=team", env)
+	}
+	for _, raw := range ports {
+		port, _ := raw.(map[string]any)
+		if port["name"] == "asset-status" {
+			t.Fatalf("service ports = %v, want no asset-status backend", ports)
+		}
 	}
 	if definition.Package.Digest == "" {
 		t.Fatal("definition carries no package digest")
