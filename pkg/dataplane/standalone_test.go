@@ -115,6 +115,31 @@ func TestFromEnvironmentKeepsTheInjectedValues(t *testing.T) {
 	if deployment.EntryOrigin != product.DefaultEntryOrigin {
 		t.Fatalf("entry origin = %q, want the product default %q", deployment.EntryOrigin, product.DefaultEntryOrigin)
 	}
+	if deployment.AssetStatusAddr != dataplane.DefaultAssetStatusAddr {
+		t.Fatalf("asset status address = %q, want the default %q", deployment.AssetStatusAddr, dataplane.DefaultAssetStatusAddr)
+	}
+	if deployment.Splitter.Valid {
+		t.Fatalf("splitter = %+v, want an unbound config when no asset values are injected", deployment.Splitter)
+	}
+	authority := newTestAuthority(t)
+	values[dataplane.EnvAssetUpstream] = "https://assets.internal.example"
+	values[dataplane.EnvAssetUpstreamCA] = string(authority.certPEM)
+	values[dataplane.EnvAssetConfigUID] = "config-uid"
+	values[dataplane.EnvAssetConfigVersion] = "7"
+	values[dataplane.EnvAssetPodUID] = "pod-uid"
+	values[dataplane.EnvAssetStatusAddr] = "127.0.0.1:9443"
+	deployment, err = dataplane.FromEnvironment(func(name string) string { return values[name] })
+	if err != nil {
+		t.Fatalf("read the deployment with asset wiring: %v", err)
+	}
+	if !deployment.Splitter.Valid || deployment.Splitter.Upstream != "https://assets.internal.example" ||
+		deployment.Splitter.ConfigUID != "config-uid" || deployment.Splitter.Version != "7" ||
+		deployment.Splitter.PodUID != "pod-uid" {
+		t.Fatalf("splitter = %+v, want the injected asset wiring", deployment.Splitter)
+	}
+	if deployment.AssetStatusAddr != "127.0.0.1:9443" {
+		t.Fatalf("asset status address = %q, want the injected address", deployment.AssetStatusAddr)
+	}
 	values[dataplane.EnvEntryOrigin] = "https://files.example"
 	deployment, err = dataplane.FromEnvironment(func(name string) string { return values[name] })
 	if err != nil {

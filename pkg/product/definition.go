@@ -36,6 +36,8 @@ spec:
     metadata:
       labels:
         app: {{ .Name }}
+      annotations:
+        kos.tsic.top/app-assets-splitter: dataplane
     spec:
       serviceAccountName: {{ .Name }}
       containers:
@@ -44,9 +46,13 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: asset-status
+              containerPort: 8081
           env:
             - name: KOS_FILEMANAGER_ADDR
               value: ":8080"
+            - name: KOS_FILEMANAGER_ASSET_STATUS_ADDR
+              value: ":8081"
             - name: KOS_FILEMANAGER_VOLUME_ROOT
               value: /volumes
             - name: KOS_FILEMANAGER_VOLUME_NAMESPACE

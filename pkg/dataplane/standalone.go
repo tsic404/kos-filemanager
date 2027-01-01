@@ -33,8 +33,13 @@ const (
 	EnvEntryOrigin = "KOS_FILEMANAGER_ENTRY_ORIGIN"
 	// EnvKubeconfig is the cluster credentials file; empty means in-cluster.
 	EnvKubeconfig = "KOS_FILEMANAGER_KUBECONFIG"
+	// EnvAssetStatusAddr is the private readiness port the splitter listens on;
+	// it is never exposed through the Service or Ingress (KOSD-C-130).
+	EnvAssetStatusAddr = "KOS_FILEMANAGER_ASSET_STATUS_ADDR"
 	// DefaultAddr is the listen address when none is injected.
 	DefaultAddr = ":8080"
+	// DefaultAssetStatusAddr is the private readiness listen address.
+	DefaultAssetStatusAddr = ":8081"
 )
 
 // Deployment is what one standalone process is assembled from. Every dependency
@@ -58,6 +63,10 @@ type Deployment struct {
 	Log *slog.Logger
 	// Now supplies the clock; nil reads the wall clock.
 	Now func() time.Time
+	// Splitter is the injected KOSD-C-130 asset splitter snapshot.
+	Splitter SplitterConfig
+	// AssetStatusAddr is the private readiness listen address (KOSD-C-130).
+	AssetStatusAddr string
 }
 
 // FromEnvironment reads the deployment inputs. A required input that is missing
@@ -71,9 +80,14 @@ func FromEnvironment(getenv func(string) string) (Deployment, error) {
 		WindowVerificationDir: strings.TrimSpace(getenv(EnvWindowVerificationDir)),
 		EntryOrigin:           strings.TrimSpace(getenv(EnvEntryOrigin)),
 		Kubeconfig:            strings.TrimSpace(getenv(EnvKubeconfig)),
+		Splitter:              LoadSplitterConfig(getenv),
+		AssetStatusAddr:       strings.TrimSpace(getenv(EnvAssetStatusAddr)),
 	}
 	if deployment.Addr == "" {
 		deployment.Addr = DefaultAddr
+	}
+	if deployment.AssetStatusAddr == "" {
+		deployment.AssetStatusAddr = DefaultAssetStatusAddr
 	}
 	if deployment.EntryOrigin == "" {
 		deployment.EntryOrigin = product.DefaultEntryOrigin
@@ -133,6 +147,7 @@ func newStandalone(deployment Deployment, inCluster func() (*rest.Config, error)
 		Roots:       DirectoryRoots{Base: deployment.VolumeRoot},
 		Log:         deployment.Log,
 		Now:         deployment.Now,
+		Splitter:    deployment.Splitter,
 	})
 }
 

@@ -49,12 +49,19 @@ make package
 | `KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR` | 交付的校验身份目录：`tls.crt`、`tls.key`、`ca.crt`、`address`（由 `kosadm window-verification approve` 写入的 Secret 挂载） |
 | `KOS_FILEMANAGER_KUBECONFIG` | 集群凭据文件；留空表示使用 Pod 内的服务账号 |
 
-另可给 `KOS_FILEMANAGER_ADDR`（默认 `:8080`）与 `KOS_FILEMANAGER_ENTRY_ORIGIN`（默认产品声明的 entry origin）。前两项缺失、路径不可读、以及既无 kubeconfig 又无服务账号时，进程打印原因并以非零码退出，不会以半套授权输入开始服务。
+另可给 `KOS_FILEMANAGER_ADDR`（默认 `:8080`）、`KOS_FILEMANAGER_ENTRY_ORIGIN`（默认产品声明的 entry origin）与 `KOS_FILEMANAGER_ASSET_STATUS_ADDR`（默认 `:8081`）。前两项缺失、路径不可读、以及既无 kubeconfig 又无服务账号时，进程打印原因并以非零码退出，不会以半套授权输入开始服务。
+
+同源窗口的分流参数由控制面从 `ConfigMap/kosd-window-routing` 注入，数据面不自行配置：
+`KOS_APP_ASSET_UPSTREAM`、`KOS_APP_ASSET_UPSTREAM_CA_PEM`、`KOS_APP_ASSET_CONFIG_UID`、
+`KOS_APP_ASSET_CONFIG_VERSION` 与 `KOS_APP_ASSET_POD_UID`。缺少任一参数时分流器保持未绑定：
+`/app-assets/` 请求返回 503，业务路径照常服务（`KOSD-C-130`）。`asset-status` 监听只回答
+`GET /internal/app-assets/status`，独立于 Service 暴露的 `http` 端口，不能作为 Service 或入口后端。
 
 `config/dataplane/deployment.yaml` 给出对应清单：单副本 Deployment、Service、ServiceAccount，以及只允许 `get`/`list` 卷的 ClusterRole——数据面不写卷，也不持有其他权限。部署清单同时声明：
 
 - `/volumes` 下的 hostPath，目录按 `<namespace>/<name>` 对应卷；
 - `/var/run/kos/window-verification` 下的只读 Secret 挂载，安装方把专用 mTLS 客户端身份、服务端信任材料与私有 HTTPS 校验地址交付到这里；
 - `KOS_FILEMANAGER_VOLUME_ROOT=/volumes`、`KOS_FILEMANAGER_WINDOW_VERIFICATION_DIR=/var/run/kos/window-verification`、`KOS_FILEMANAGER_ENTRY_ORIGIN=https://filemanager.kos.local`。
+- Pod 模板以 `kos.tsic.top/app-assets-splitter: dataplane` 标出负责同源分流的容器，容器声明 `http` 与 `asset-status` 两个端口；Service 只选择 `http`。
 
 数据面不缓存校验结果：每个受保护请求都向私有 HTTPS 入口发一次校验，控制面以当前令牌状态回答，因此关窗、退出与卸载在下一次请求即生效；校验不可达、被拒绝身份或回答无法确认时返回 503，不用旧结果兜底（`KOSD-C-131`）。
